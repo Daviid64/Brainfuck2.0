@@ -2,10 +2,13 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::process::{Command, exit};
+use std::collections::HashMap;
 
 const MAX_NESTED_LOOPS: usize = 1024;
 const TAPE_SIZE: usize = 30000;
 const MAX_REPEAT: usize = 1_000_000;
+
+type Consts = HashMap<String, (i64, usize)>; // nom → (valeur, ligne de définition)
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -151,14 +154,14 @@ fn skip_spaces(chars: &[char], i: &mut usize) {
     }
 }
 
-/// facteur : un nombre, un caractère 'A', ou (expression)
-fn parse_factor(chars: &[char], i: &mut usize, line: usize) -> i64 {
+/// facteur : un nombre, un caractère 'A', une constante, ou (expression)
+fn parse_factor(chars: &[char], i: &mut usize, line: usize, consts: &Consts) -> i64 {
     if *i >= chars.len() {
         lex_error(line, "nombre attendu");
     }
     if chars[*i] == '(' {
         *i += 1;
-        let v = parse_sum(chars, i, line);
+        let v = parse_sum(chars, i, line, consts);
         skip_spaces(chars, i);
         if *i >= chars.len() || chars[*i] != ')' {
             lex_error(line, "parenthèse fermante ')' manquante");
@@ -170,15 +173,26 @@ fn parse_factor(chars: &[char], i: &mut usize, line: usize) -> i64 {
         let n = read_number(chars, i, line);
         return i64::try_from(n).unwrap_or(i64::MAX);
     }
+    if chars[*i].is_alphabetic() || chars[*i] == '_' {
+        let start = *i;
+        while *i < chars.len() && (chars[*i].is_alphanumeric() || chars[*i] == '_') {
+            *i += 1;
+        }
+        let name: String = chars[start..*i].iter().collect();
+        return match consts.get(&name) {
+            Some(&(v, _)) => v,
+            None => lex_error(line, &format!("constante inconnue : '{}'", name)),
+        };
+    }
     lex_error(line, "nombre attendu")
 }
 
 /// terme : facteur (* / % facteur)*
-fn parse_term(chars: &[char], i: &mut usize, line: usize, nested: bool) -> i64 {
+fn parse_term(chars: &[char], i: &mut usize, line: usize, nested: bool, consts: &Consts) -> i64 {
     if nested {
         skip_spaces(chars, i);
     }
-    let mut value = parse_factor(chars, i, line);
+    let mut value = parse_factor(chars, i, line, consts);
     loop {
         if nested {
             skip_spaces(chars, i);
@@ -198,7 +212,7 @@ fn parse_term(chars: &[char], i: &mut usize, line: usize, nested: bool) -> i64 {
         if nested {
             skip_spaces(chars, i);
         }
-        let rhs = parse_factor(chars, i, line);
+        let rhs = parse_factor(chars, i, line, consts);
         let r = match op {
             '*' => value.checked_mul(rhs),
             '/' => {
@@ -222,8 +236,8 @@ fn parse_term(chars: &[char], i: &mut usize, line: usize, nested: bool) -> i64 {
 }
 
 /// somme : terme (+ - terme)*   (uniquement entre parenthèses)
-fn parse_sum(chars: &[char], i: &mut usize, line: usize) -> i64 {
-    let mut value = parse_term(chars, i, line, true);
+fn parse_sum(chars: &[char], i: &mut usize, line: usize, consts: &Consts) -> i64 {
+    let mut value = parse_term(chars, i, line, true, consts);
     loop {
         skip_spaces(chars, i);
         if *i >= chars.len() {
@@ -234,7 +248,7 @@ fn parse_sum(chars: &[char], i: &mut usize, line: usize) -> i64 {
             break;
         }
         *i += 1;
-        let rhs = parse_term(chars, i, line, true);
+        let rhs = parse_term(chars, i, line, true, consts);
         let r = if op == '+' {
             value.checked_add(rhs)
         } else {
@@ -245,9 +259,28 @@ fn parse_sum(chars: &[char], i: &mut usize, line: usize) -> i64 {
     value
 }
 
+/// Après une valeur n : "=" (affectation) ou une instruction (répétition)
+fn finish_number(tokens: &mut Vec<Token>, chars: &[char], i: &mut usize, n: i64, line: usize) {
+    if *i < chars.len() && chars[*i] == '=' {
+        tokens.push(Token { tok: Tok::Set(n.rem_euclid(256) as usize), line });
+        *i += 1;
+    } else if *i < chars.len() && REPEATABLE.contains(chars[*i]) {
+        if n < 0 {
+            lex_error(line, "répétition négative");
+        }
+        let n = n as usize;
+        if n > MAX_REPEAT {
+            lex_error(line, &format!("répétition trop grande ({} > {})", n, MAX_REPEAT));
+        }
+        tokens.push(Token { tok: Tok::Repeat(n, chars[*i]), line });
+        *i += 1;
+    }
+}
+
 fn lex(src: &str) -> Vec<Token> {
     let chars: Vec<char> = src.chars().collect();
     let mut tokens: Vec<Token> = Vec::new();
+    let mut consts: Consts = HashMap::new();
     let mut i = 0;
     let mut line = 1;
 
@@ -268,23 +301,10 @@ fn lex(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Nombre, caractère ou calcul, suivi de = (affectation) ou d'une instruction (répétition)
+        // Nombre, caractère ou calcul : 72=  'A'=  7*10=  (2+3)+
         if c.is_ascii_digit() || c == '\'' || c == '(' {
-            let n = parse_term(&chars, &mut i, line, false);
-            if i < chars.len() && chars[i] == '=' {
-                tokens.push(Token { tok: Tok::Set(n.rem_euclid(256) as usize), line });
-                i += 1;
-            } else if i < chars.len() && REPEATABLE.contains(chars[i]) {
-                if n < 0 {
-                    lex_error(line, "répétition négative");
-                }
-                let n = n as usize;
-                if n > MAX_REPEAT {
-                    lex_error(line, &format!("répétition trop grande ({} > {})", n, MAX_REPEAT));
-                }
-                tokens.push(Token { tok: Tok::Repeat(n, chars[i]), line });
-                i += 1;
-            }
+            let n = parse_term(&chars, &mut i, line, false, &consts);
+            finish_number(&mut tokens, &chars, &mut i, n, line);
             continue;
         }
 
@@ -327,13 +347,14 @@ fn lex(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // #50. affiche un nombre, #7*10. affiche un calcul
+        // #50. affiche un nombre, #7*10. ou #taille. affiche un calcul
         if c == '#' {
             let start = i + 1;
             let mut j = start;
             while j < chars.len() && chars[j].is_ascii_digit() {
                 j += 1;
             }
+            let is_name = start < chars.len() && (chars[start].is_alphabetic() || chars[start] == '_');
             if j > start && j < chars.len() && chars[j] == '.' {
                 // nombre simple, de taille illimitée
                 let digits: String = chars[start..j].iter().collect();
@@ -342,11 +363,11 @@ fn lex(src: &str) -> Vec<Token> {
                 tokens.push(Token { tok: Tok::Print(text), line });
                 i = j + 1;
             } else if start < chars.len()
-                && (chars[start] == '(' || chars[start] == '\'' || j > start)
+                && (chars[start] == '(' || chars[start] == '\'' || j > start || is_name)
             {
-                // calcul : #7*10.  #(2+3).  #'A'.
+                // calcul ou constante
                 let mut k = start;
-                let n = parse_term(&chars, &mut k, line, false);
+                let n = parse_term(&chars, &mut k, line, false, &consts);
                 if k < chars.len() && chars[k] == '.' {
                     tokens.push(Token { tok: Tok::Print(n.to_string()), line });
                     i = k + 1;
@@ -359,31 +380,83 @@ fn lex(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // P -> 17 : aller directement à la case 17
-        if c == 'P' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] == ' ' {
-                j += 1;
+        // Mot : définition C:nom=valeur, P -> case, constante, ou simple commentaire
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
             }
-            if j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] == '>' {
-                j += 2;
+            let word: String = chars[start..i].iter().collect();
+
+            // Définition : C:nom=valeur
+            if word == "C" && i < chars.len() && chars[i] == ':' {
+                i += 1;
+                if i >= chars.len() || !(chars[i].is_alphabetic() || chars[i] == '_') {
+                    lex_error(line, "nom de constante attendu après 'C:'");
+                }
+                let name_start = i;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let name: String = chars[name_start..i].iter().collect();
+                if name == "C" || name == "P" {
+                    lex_error(line, &format!("'{}' est un nom réservé", name));
+                }
+                if let Some(&(_, prev)) = consts.get(&name) {
+                    lex_error(line, &format!("la constante '{}' est déjà définie (ligne {})", name, prev));
+                }
+                skip_spaces(&chars, &mut i);
+                if i >= chars.len() || chars[i] != '=' {
+                    lex_error(line, &format!("'=' attendu après 'C:{}'", name));
+                }
+                i += 1;
+                skip_spaces(&chars, &mut i);
+                let value = parse_term(&chars, &mut i, line, false, &consts);
+                consts.insert(name, (value, line));
+                continue;
+            }
+
+            // Aller à une case : P -> 17   ou   P -> nom
+            if word == "P" {
+                let mut j = i;
                 while j < chars.len() && chars[j] == ' ' {
                     j += 1;
                 }
-                let start = j;
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
+                if j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] == '>' {
+                    j += 2;
+                    while j < chars.len() && chars[j] == ' ' {
+                        j += 1;
+                    }
+                    if j < chars.len()
+                        && (chars[j].is_ascii_digit()
+                            || chars[j] == '\''
+                            || chars[j] == '('
+                            || chars[j].is_alphabetic()
+                            || chars[j] == '_')
+                    {
+                        let mut k = j;
+                        let n = parse_term(&chars, &mut k, line, false, &consts);
+                        if n < 0 {
+                            lex_error(line, "numéro de case négatif");
+                        }
+                        tokens.push(Token { tok: Tok::Goto(n as usize), line });
+                        i = k;
+                    }
                 }
-                if j > start {
-                    tokens.push(Token { tok: Tok::Goto(parse_num(&chars[start..j])), line });
-                    i = j;
-                    continue;
-                }
+                continue;
             }
-            i += 1;
+
+            // Constante connue : elle s'utilise comme un nombre
+            if consts.contains_key(&word) {
+                i = start;
+                let n = parse_term(&chars, &mut i, line, false, &consts);
+                finish_number(&mut tokens, &chars, &mut i, n, line);
+            }
+            // sinon : mot inconnu, c'est un commentaire
             continue;
         }
 
+        // Instruction Brainfuck simple
         if BF_CHARS.contains(c) {
             tokens.push(Token { tok: Tok::Instr(c), line });
         }
