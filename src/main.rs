@@ -20,8 +20,9 @@ enum Tok {
     Repeat(usize, char), // 12+  (répétition)
     Set(usize),          // 72=  (affectation)
     Clear,               // =    (mettre la case à 0)
-    Print(String),    // #50. (afficher un nombre)
+    Print(String),       // #50. (afficher un nombre ou un texte connu à la compilation)
     Goto(usize),         // P -> 17
+    PrintCell(Option<usize>), // #age. (Some(case)) ou #. (None = case courante)
 }
 
 struct Token {
@@ -48,6 +49,7 @@ enum OpKind {
     MulAdd,
     PrintNum,
     Goto,
+    PrintCell,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -359,14 +361,43 @@ fn lex(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // #50. affiche un nombre, #7*10. ou #taille. affiche un calcul
+        // #50. nombre, #7*10. ou #taille. calcul, #age. variable, #. case courante
         if c == '#' {
             let start = i + 1;
+
+            // #. : affiche la case courante en décimal
+            if start < chars.len() && chars[start] == '.' {
+                tokens.push(Token { tok: Tok::PrintCell(None), line });
+                i = start + 1;
+                continue;
+            }
+
             let mut j = start;
             while j < chars.len() && chars[j].is_ascii_digit() {
                 j += 1;
             }
             let is_name = start < chars.len() && (chars[start].is_alphabetic() || chars[start] == '_');
+
+            // #age. : affiche la valeur d'une variable
+            if is_name {
+                let mut k = start;
+                while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+                    k += 1;
+                }
+                let name: String = chars[start..k].iter().collect();
+                if let Some((Name::Var(addr), _)) = consts.get(&name) {
+                    if k < chars.len() && chars[k] == '.' {
+                        tokens.push(Token { tok: Tok::PrintCell(Some(*addr)), line });
+                        i = k + 1;
+                        continue;
+                    }
+                    lex_error(
+                        line,
+                        &format!("'{}' est une variable : écrivez '#{}.' pour afficher sa valeur", name, name),
+                    );
+                }
+            }
+
             if j > start && j < chars.len() && chars[j] == '.' {
                 let digits: String = chars[start..j].iter().collect();
                 let trimmed = digits.trim_start_matches('0');
@@ -389,7 +420,7 @@ fn lex(src: &str) -> Vec<Token> {
             }
             continue;
         }
-
+        
         // Mot : C:nom=valeur, V:nom=valeur, P -> case, constante, ou commentaire
         if c.is_alphabetic() || c == '_' {
             let start = i;
@@ -519,7 +550,7 @@ fn check_brackets(tokens: &[Token]) {
         }
     }
     if let Some(line) = stack.last() {
-        eprintln!("Erreur : {} '[' non fermé(s) (le dernier ligne {})", stack.len(), line);
+        eprintln!("Erreur : {} '[' non fermé(s) (le dernier à la ligne {})", stack.len(), line);
         exit(1);
     }
 }
@@ -553,11 +584,16 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
                 out.push_str(&n.to_string());
                 out.push(' ');
             }
+            Tok::PrintCell(Some(addr)) => {
+                out.push('~');
+                out.push_str(&addr.to_string());
+                out.push(' ');
+            }
+            Tok::PrintCell(None) => out.push_str("~ "),
         }
     }
     (out, texts)
 }
-
 /* ── Compilation vers IR optimisé ── */
 fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
     let mut p = Program::new();
@@ -674,6 +710,21 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                 continue;
             }
 
+            '~' => {
+                let mut j = i + 1;
+                let mut n: usize = 0;
+                let mut has_digits = false;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    n = n.saturating_mul(10).saturating_add((bytes[j] - b'0') as usize);
+                    has_digits = true;
+                    j += 1;
+                }
+                // -1 signifie « la case courante »
+                p.emit(OpKind::PrintCell, if has_digits { (n % TAPE_SIZE) as i32 } else { -1 });
+                i = j;
+                continue;
+            }
+
             _ => {} // commentaire, tout caractère non-BF est ignoré
         }
         i += 1;
@@ -743,17 +794,20 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
     let moves_ptr = p.ops.iter().any(|op| {
         matches!(op.kind, OpKind::Move | OpKind::ScanR | OpKind::ScanL | OpKind::Goto)
     });
-    let uses_input = p.ops.iter().any(|op| {
-        matches!(op.kind, OpKind::In | OpKind::ReadStr)
-    });
+    let uses_in = p.ops.iter().any(|op| matches!(op.kind, OpKind::In));
+    let uses_readstr = p.ops.iter().any(|op| matches!(op.kind, OpKind::ReadStr));
+    let uses_input = uses_in || uses_readstr;
 
     writeln!(out, "// Fichier généré automatiquement par bfc-rs. Ne pas éditer à la main.")?;
-    writeln!(out, "#![allow(unused_assignments)]")?;
-    if uses_input {
-        writeln!(out, "use std::io::{{self, BufRead, Read, Write}};")?;
-    } else {
-        writeln!(out, "use std::io::{{self, Write}};")?;
+    writeln!(out, "#![allow(unused_assignments, unused_mut, unused_variables)]")?;
+    let mut imports = vec!["self", "Write"];
+    if uses_in {
+        imports.push("Read");
     }
+    if uses_readstr {
+        imports.push("BufRead");
+    }
+    writeln!(out, "use std::io::{{{}}};", imports.join(", "))?;
     writeln!(out)?;
     writeln!(out, "fn main() {{")?;
     writeln!(out, "    let mut tape: [u8; {}] = [0; {}];", TAPE_SIZE, TAPE_SIZE)?;
@@ -876,7 +930,15 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
 
             OpKind::Goto => {
                 writeln!(out, "    ptr = {};", op.arg)?;
-            }   
+            }
+
+                        OpKind::PrintCell => {
+                if op.arg < 0 {
+                    writeln!(out, "    write!(out, \"{{}}\", tape[ptr]).unwrap();")?;
+                } else {
+                    writeln!(out, "    write!(out, \"{{}}\", tape[{}]).unwrap();", op.arg)?;
+                }
+            }
 
         }
     }
