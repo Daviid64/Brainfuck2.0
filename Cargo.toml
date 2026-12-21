@@ -1,0 +1,12 @@
+[package]
+name = "bfc-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Compilateur Brainfuck -> Rust -> binaire natif"
+
+[[bin]]
+name = "bfc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
