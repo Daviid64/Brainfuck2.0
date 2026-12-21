@@ -145,6 +145,106 @@ fn read_number(chars: &[char], i: &mut usize, line: usize) -> usize {
     value as usize
 }
 
+fn skip_spaces(chars: &[char], i: &mut usize) {
+    while *i < chars.len() && (chars[*i] == ' ' || chars[*i] == '\t') {
+        *i += 1;
+    }
+}
+
+/// facteur : un nombre, un caractère 'A', ou (expression)
+fn parse_factor(chars: &[char], i: &mut usize, line: usize) -> i64 {
+    if *i >= chars.len() {
+        lex_error(line, "nombre attendu");
+    }
+    if chars[*i] == '(' {
+        *i += 1;
+        let v = parse_sum(chars, i, line);
+        skip_spaces(chars, i);
+        if *i >= chars.len() || chars[*i] != ')' {
+            lex_error(line, "parenthèse fermante ')' manquante");
+        }
+        *i += 1;
+        return v;
+    }
+    if chars[*i].is_ascii_digit() || chars[*i] == '\'' {
+        let n = read_number(chars, i, line);
+        return i64::try_from(n).unwrap_or(i64::MAX);
+    }
+    lex_error(line, "nombre attendu")
+}
+
+/// terme : facteur (* / % facteur)*
+fn parse_term(chars: &[char], i: &mut usize, line: usize, nested: bool) -> i64 {
+    if nested {
+        skip_spaces(chars, i);
+    }
+    let mut value = parse_factor(chars, i, line);
+    loop {
+        if nested {
+            skip_spaces(chars, i);
+        }
+        if *i >= chars.len() {
+            break;
+        }
+        let op = chars[*i];
+        if op != '*' && op != '/' && op != '%' {
+            break;
+        }
+        // "//" est un commentaire, pas une division
+        if op == '/' && *i + 1 < chars.len() && chars[*i + 1] == '/' {
+            break;
+        }
+        *i += 1;
+        if nested {
+            skip_spaces(chars, i);
+        }
+        let rhs = parse_factor(chars, i, line);
+        let r = match op {
+            '*' => value.checked_mul(rhs),
+            '/' => {
+                if rhs == 0 {
+                    lex_error(line, "division par zéro")
+                } else {
+                    value.checked_div(rhs)
+                }
+            }
+            _ => {
+                if rhs == 0 {
+                    lex_error(line, "modulo par zéro")
+                } else {
+                    value.checked_rem(rhs)
+                }
+            }
+        };
+        value = r.unwrap_or_else(|| lex_error(line, "dépassement de capacité dans le calcul"));
+    }
+    value
+}
+
+/// somme : terme (+ - terme)*   (uniquement entre parenthèses)
+fn parse_sum(chars: &[char], i: &mut usize, line: usize) -> i64 {
+    let mut value = parse_term(chars, i, line, true);
+    loop {
+        skip_spaces(chars, i);
+        if *i >= chars.len() {
+            break;
+        }
+        let op = chars[*i];
+        if op != '+' && op != '-' {
+            break;
+        }
+        *i += 1;
+        let rhs = parse_term(chars, i, line, true);
+        let r = if op == '+' {
+            value.checked_add(rhs)
+        } else {
+            value.checked_sub(rhs)
+        };
+        value = r.unwrap_or_else(|| lex_error(line, "dépassement de capacité dans le calcul"));
+    }
+    value
+}
+
 fn lex(src: &str) -> Vec<Token> {
     let chars: Vec<char> = src.chars().collect();
     let mut tokens: Vec<Token> = Vec::new();
@@ -168,13 +268,17 @@ fn lex(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Nombre (72) ou caractère ('A'), suivi de = (affectation) ou d'une instruction (répétition)
-        if c.is_ascii_digit() || c == '\'' {
-            let n = read_number(&chars, &mut i, line);
+        // Nombre, caractère ou calcul, suivi de = (affectation) ou d'une instruction (répétition)
+        if c.is_ascii_digit() || c == '\'' || c == '(' {
+            let n = parse_term(&chars, &mut i, line, false);
             if i < chars.len() && chars[i] == '=' {
-                tokens.push(Token { tok: Tok::Set(n), line });
+                tokens.push(Token { tok: Tok::Set(n.rem_euclid(256) as usize), line });
                 i += 1;
             } else if i < chars.len() && REPEATABLE.contains(chars[i]) {
+                if n < 0 {
+                    lex_error(line, "répétition négative");
+                }
+                let n = n as usize;
                 if n > MAX_REPEAT {
                     lex_error(line, &format!("répétition trop grande ({} > {})", n, MAX_REPEAT));
                 }
@@ -223,7 +327,7 @@ fn lex(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // #50. : affiche un nombre
+        // #50. affiche un nombre, #7*10. affiche un calcul
         if c == '#' {
             let start = i + 1;
             let mut j = start;
@@ -231,11 +335,24 @@ fn lex(src: &str) -> Vec<Token> {
                 j += 1;
             }
             if j > start && j < chars.len() && chars[j] == '.' {
+                // nombre simple, de taille illimitée
                 let digits: String = chars[start..j].iter().collect();
                 let trimmed = digits.trim_start_matches('0');
                 let text = if trimmed.is_empty() { "0".to_string() } else { trimmed.to_string() };
                 tokens.push(Token { tok: Tok::Print(text), line });
                 i = j + 1;
+            } else if start < chars.len()
+                && (chars[start] == '(' || chars[start] == '\'' || j > start)
+            {
+                // calcul : #7*10.  #(2+3).  #'A'.
+                let mut k = start;
+                let n = parse_term(&chars, &mut k, line, false);
+                if k < chars.len() && chars[k] == '.' {
+                    tokens.push(Token { tok: Tok::Print(n.to_string()), line });
+                    i = k + 1;
+                } else {
+                    i = k; // pas de point : ignoré
+                }
             } else {
                 i = j;
             }
