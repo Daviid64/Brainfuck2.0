@@ -13,7 +13,7 @@ enum Tok {
     Repeat(usize, char), // 12+  (répétition)
     Set(usize),          // 72=  (affectation)
     Clear,               // =    (mettre la case à 0)
-    PrintNum(String),    // #50. (afficher un nombre)
+    Print(String),    // #50. (afficher un nombre)
     Goto(usize),         // P -> 17
 }
 
@@ -87,7 +87,64 @@ fn parse_num(digits: &[char]) -> usize {
     n
 }
 
-/* ── Lexeur : découpe le programme en éléments ── */
+fn lex_error(line: usize, msg: &str) -> ! {
+    eprintln!("Erreur ligne {} : {}", line, msg);
+    exit(1);
+}
+
+fn escape_value(c: char, line: usize) -> u32 {
+    match c {
+        'n' => 10,
+        't' => 9,
+        'r' => 13,
+        '0' => 0,
+        '\\' => 92,
+        '\'' => 39,
+        '"' => 34,
+        _ => lex_error(line, &format!("séquence d'échappement inconnue : \\{}", c)),
+    }
+}
+
+/// Lit un nombre à la position i : des chiffres (72) ou un caractère ('A').
+fn read_number(chars: &[char], i: &mut usize, line: usize) -> usize {
+    if chars[*i].is_ascii_digit() {
+        let start = *i;
+        while *i < chars.len() && chars[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        return parse_num(&chars[start..*i]);
+    }
+
+    // Sinon : un caractère entre apostrophes, 'A' ou '\n'
+    let mut j = *i + 1;
+    if j >= chars.len() || chars[j] == '\n' {
+        lex_error(line, "caractère non fermé")
+    }
+    let value: u32 = if chars[j] == '\\' {
+        j += 1;
+        if j >= chars.len() {
+            lex_error(line, "séquence d'échappement incomplète")
+        }
+        let v = escape_value(chars[j], line);
+        j += 1;
+        v
+    } else if chars[j] == '\'' {
+        lex_error(line, "caractère vide ''")
+    } else {
+        let v = chars[j] as u32;
+        j += 1;
+        v
+    };
+    if j >= chars.len() || chars[j] != '\'' {
+        lex_error(line, "caractère non fermé (il manque l'apostrophe finale)")
+    }
+    if value > 127 {
+        lex_error(line, "seuls les caractères ASCII sont acceptés entre apostrophes")
+    }
+    *i = j + 1;
+    value as usize
+}
+
 fn lex(src: &str) -> Vec<Token> {
     let chars: Vec<char> = src.chars().collect();
     let mut tokens: Vec<Token> = Vec::new();
@@ -97,7 +154,6 @@ fn lex(src: &str) -> Vec<Token> {
     while i < chars.len() {
         let c = chars[i];
 
-        // Retour à la ligne
         if c == '\n' {
             line += 1;
             i += 1;
@@ -112,25 +168,51 @@ fn lex(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Nombre : 72= (affectation) ou 12+ (répétition)
-        if c.is_ascii_digit() {
-            let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let n = parse_num(&chars[start..i]);
+        // Nombre (72) ou caractère ('A'), suivi de = (affectation) ou d'une instruction (répétition)
+        if c.is_ascii_digit() || c == '\'' {
+            let n = read_number(&chars, &mut i, line);
             if i < chars.len() && chars[i] == '=' {
                 tokens.push(Token { tok: Tok::Set(n), line });
                 i += 1;
             } else if i < chars.len() && REPEATABLE.contains(chars[i]) {
                 if n > MAX_REPEAT {
-                    eprintln!("Erreur ligne {} : répétition trop grande ({} > {})", line, n, MAX_REPEAT);
-                    exit(1);
+                    lex_error(line, &format!("répétition trop grande ({} > {})", n, MAX_REPEAT));
                 }
                 tokens.push(Token { tok: Tok::Repeat(n, chars[i]), line });
                 i += 1;
             }
-            // sinon : chiffres ignorés
+            continue;
+        }
+
+        // Texte : "Bonjour\n".
+        if c == '"' {
+            let mut text = String::new();
+            let mut j = i + 1;
+            loop {
+                if j >= chars.len() || chars[j] == '\n' {
+                    lex_error(line, "chaîne non fermée (il manque le guillemet final)");
+                }
+                let ch = chars[j];
+                if ch == '"' {
+                    break;
+                }
+                if ch == '\\' {
+                    j += 1;
+                    if j >= chars.len() {
+                        lex_error(line, "séquence d'échappement incomplète");
+                    }
+                    text.push((escape_value(chars[j], line) as u8) as char);
+                } else {
+                    text.push(ch);
+                }
+                j += 1;
+            }
+            j += 1; // on passe le guillemet fermant
+            if j < chars.len() && chars[j] == '.' {
+                tokens.push(Token { tok: Tok::Print(text), line });
+                j += 1;
+            }
+            i = j;
             continue;
         }
 
@@ -152,10 +234,10 @@ fn lex(src: &str) -> Vec<Token> {
                 let digits: String = chars[start..j].iter().collect();
                 let trimmed = digits.trim_start_matches('0');
                 let text = if trimmed.is_empty() { "0".to_string() } else { trimmed.to_string() };
-                tokens.push(Token { tok: Tok::PrintNum(text), line });
+                tokens.push(Token { tok: Tok::Print(text), line });
                 i = j + 1;
             } else {
-                i = j; // # et chiffres ignorés
+                i = j;
             }
             continue;
         }
@@ -181,15 +263,13 @@ fn lex(src: &str) -> Vec<Token> {
                     continue;
                 }
             }
-            i += 1; // ce P n'était pas une instruction
+            i += 1;
             continue;
         }
 
-        // Instruction Brainfuck simple
         if BF_CHARS.contains(c) {
             tokens.push(Token { tok: Tok::Instr(c), line });
         }
-        // tout le reste est ignoré
         i += 1;
     }
     tokens
@@ -215,9 +295,9 @@ fn check_brackets(tokens: &[Token]) {
     }
 }
 
-/* ── Pont : éléments → texte noyau pour compile_to_ir ── */
-fn lower(tokens: &[Token]) -> String {
+fn lower(tokens: &[Token]) -> (String, Vec<String>) {
     let mut out = String::new();
+    let mut texts: Vec<String> = Vec::new();
     for t in tokens {
         match &t.tok {
             Tok::Instr(c) => out.push(*c),
@@ -233,10 +313,11 @@ fn lower(tokens: &[Token]) -> String {
                 }
             }
             Tok::Clear => out.push_str("[-]"),
-            Tok::PrintNum(s) => {
+            Tok::Print(s) => {
                 out.push('#');
-                out.push_str(s);
+                out.push_str(&texts.len().to_string()); // numéro du texte
                 out.push('.');
+                texts.push(s.clone());
             }
             Tok::Goto(n) => {
                 out.push('^');
@@ -245,12 +326,13 @@ fn lower(tokens: &[Token]) -> String {
             }
         }
     }
-    out
+    (out, texts)
 }
 
 /* ── Compilation vers IR optimisé ── */
-fn compile_to_ir(src: &str) -> Program {
+fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
     let mut p = Program::new();
+    p.numbers = texts;
     let mut label = 0;
     let mut loop_stack = [0i32; MAX_NESTED_LOOPS];
     let mut depth = 0usize;
@@ -290,26 +372,23 @@ fn compile_to_ir(src: &str) -> Program {
             '.' => p.emit(OpKind::Out, 0),
             ',' => p.emit(OpKind::In, 0),
             '$' => p.emit(OpKind::PrintStr, 0),
+        
             '#' => {
-                // On lit tous les chiffres qui suivent le #
+                // Après '#', les chiffres sont le numéro du texte à afficher
                 let mut j = i + 1;
+                let mut idx: usize = 0;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    idx = idx * 10 + (bytes[j] - b'0') as usize;
                     j += 1;
                 }
-                let digits = &src[i + 1..j];
-
-                // Il faut des chiffres ET un '.' juste après
-                if !digits.is_empty() && j < bytes.len() && bytes[j] == b'.' {
-                    let trimmed = digits.trim_start_matches('0');
-                    let text = if trimmed.is_empty() { "0" } else { trimmed };
-                    let idx = p.numbers.len();
-                    p.numbers.push(text.to_string());
+                if j < bytes.len() && bytes[j] == b'.' {
                     p.emit(OpKind::PrintNum, idx as i32);
-                    j += 1;                      // on consomme le '.'
+                    j += 1;
                 }
                 i = j;
                 continue;
             }
+
             '@' => p.emit(OpKind::ReadStr, 0),
             '[' => {
                 // Optimisations spéciales de motifs
@@ -559,7 +638,7 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
 
             OpKind::PrintNum => {
                 let text = &p.numbers[op.arg as usize];
-                writeln!(out, "    out.write_all(b\"{}\").unwrap();", text)?;
+                writeln!(out, "    out.write_all(b\"{}\").unwrap();", text.as_bytes().escape_ascii())?;
             }
 
             OpKind::Goto => {
@@ -631,9 +710,9 @@ fn main() {
 
     let tokens = lex(&read_file(&src_path));
     check_brackets(&tokens);
-    let src = lower(&tokens);
+    let (src, texts) = lower(&tokens);
 
-    let mut prog = compile_to_ir(&src);
+    let mut prog = compile_to_ir(&src, texts);
     prog.ops = optimize_loops(&prog.ops);
 
     if stats {
