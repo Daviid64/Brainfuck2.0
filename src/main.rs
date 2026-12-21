@@ -8,7 +8,11 @@ const MAX_NESTED_LOOPS: usize = 1024;
 const TAPE_SIZE: usize = 30000;
 const MAX_REPEAT: usize = 1_000_000;
 
-type Consts = HashMap<String, (i64, usize)>; // nom → (valeur, ligne de définition)
+enum Name {
+    Const(i64),   // constante : une valeur connue à la compilation
+    Var(usize),   // variable : le numéro de sa case mémoire
+}
+type Consts = HashMap<String, (Name, usize)>; // nom → (sens, ligne de définition)
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -180,7 +184,14 @@ fn parse_factor(chars: &[char], i: &mut usize, line: usize, consts: &Consts) -> 
         }
         let name: String = chars[start..*i].iter().collect();
         return match consts.get(&name) {
-            Some(&(v, _)) => v,
+            Some((Name::Const(v), _)) => *v,
+            Some((Name::Var(_), _)) => lex_error(
+                line,
+                &format!(
+                    "'{}' est une variable : utilisez 'P -> {}' pour vous placer dessus",
+                    name, name
+                ),
+            ),
             None => lex_error(line, &format!("constante inconnue : '{}'", name)),
         };
     }
@@ -281,6 +292,7 @@ fn lex(src: &str) -> Vec<Token> {
     let chars: Vec<char> = src.chars().collect();
     let mut tokens: Vec<Token> = Vec::new();
     let mut consts: Consts = HashMap::new();
+    let mut next_var: usize = 0; // NOUVEAU : prochaine case libre pour une variable
     let mut i = 0;
     let mut line = 1;
 
@@ -356,7 +368,6 @@ fn lex(src: &str) -> Vec<Token> {
             }
             let is_name = start < chars.len() && (chars[start].is_alphabetic() || chars[start] == '_');
             if j > start && j < chars.len() && chars[j] == '.' {
-                // nombre simple, de taille illimitée
                 let digits: String = chars[start..j].iter().collect();
                 let trimmed = digits.trim_start_matches('0');
                 let text = if trimmed.is_empty() { "0".to_string() } else { trimmed.to_string() };
@@ -365,14 +376,13 @@ fn lex(src: &str) -> Vec<Token> {
             } else if start < chars.len()
                 && (chars[start] == '(' || chars[start] == '\'' || j > start || is_name)
             {
-                // calcul ou constante
                 let mut k = start;
                 let n = parse_term(&chars, &mut k, line, false, &consts);
                 if k < chars.len() && chars[k] == '.' {
                     tokens.push(Token { tok: Tok::Print(n.to_string()), line });
                     i = k + 1;
                 } else {
-                    i = k; // pas de point : ignoré
+                    i = k;
                 }
             } else {
                 i = j;
@@ -380,7 +390,7 @@ fn lex(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Mot : définition C:nom=valeur, P -> case, constante, ou simple commentaire
+        // Mot : C:nom=valeur, V:nom=valeur, P -> case, constante, ou commentaire
         if c.is_alphabetic() || c == '_' {
             let start = i;
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
@@ -388,35 +398,49 @@ fn lex(src: &str) -> Vec<Token> {
             }
             let word: String = chars[start..i].iter().collect();
 
-            // Définition : C:nom=valeur
-            if word == "C" && i < chars.len() && chars[i] == ':' {
+            // MODIFIÉ : définition d'une constante (C:) ou d'une variable (V:)
+            if (word == "C" || word == "V") && i < chars.len() && chars[i] == ':' {
+                let is_var = word == "V";
                 i += 1;
                 if i >= chars.len() || !(chars[i].is_alphabetic() || chars[i] == '_') {
-                    lex_error(line, "nom de constante attendu après 'C:'");
+                    lex_error(line, &format!("nom attendu après '{}:'", word));
                 }
                 let name_start = i;
                 while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
                     i += 1;
                 }
                 let name: String = chars[name_start..i].iter().collect();
-                if name == "C" || name == "P" {
+                if name == "C" || name == "P" || name == "V" {
                     lex_error(line, &format!("'{}' est un nom réservé", name));
                 }
                 if let Some(&(_, prev)) = consts.get(&name) {
-                    lex_error(line, &format!("la constante '{}' est déjà définie (ligne {})", name, prev));
+                    lex_error(line, &format!("'{}' est déjà défini (ligne {})", name, prev));
                 }
                 skip_spaces(&chars, &mut i);
                 if i >= chars.len() || chars[i] != '=' {
-                    lex_error(line, &format!("'=' attendu après 'C:{}'", name));
+                    lex_error(line, &format!("'=' attendu après '{}:{}'", word, name));
                 }
                 i += 1;
                 skip_spaces(&chars, &mut i);
                 let value = parse_term(&chars, &mut i, line, false, &consts);
-                consts.insert(name, (value, line));
+
+                if is_var {
+                    // NOUVEAU : on réserve la prochaine case, on s'y place et on y met la valeur
+                    if next_var >= TAPE_SIZE {
+                        lex_error(line, "trop de variables");
+                    }
+                    let addr = next_var;
+                    next_var += 1;
+                    consts.insert(name, (Name::Var(addr), line));
+                    tokens.push(Token { tok: Tok::Goto(addr), line });
+                    tokens.push(Token { tok: Tok::Set(value.rem_euclid(256) as usize), line });
+                } else {
+                    consts.insert(name, (Name::Const(value), line));
+                }
                 continue;
             }
 
-            // Aller à une case : P -> 17   ou   P -> nom
+            // MODIFIÉ : P -> 17   ou   P -> constante   ou   P -> variable
             if word == "P" {
                 let mut j = i;
                 while j < chars.len() && chars[j] == ' ' {
@@ -434,6 +458,20 @@ fn lex(src: &str) -> Vec<Token> {
                             || chars[j].is_alphabetic()
                             || chars[j] == '_')
                     {
+                        // NOUVEAU : un nom de variable ?
+                        if chars[j].is_alphabetic() || chars[j] == '_' {
+                            let mut k = j;
+                            while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+                                k += 1;
+                            }
+                            let name: String = chars[j..k].iter().collect();
+                            if let Some((Name::Var(addr), _)) = consts.get(&name) {
+                                tokens.push(Token { tok: Tok::Goto(*addr), line });
+                                i = k;
+                                continue;
+                            }
+                        }
+                        // sinon : nombre, calcul ou constante
                         let mut k = j;
                         let n = parse_term(&chars, &mut k, line, false, &consts);
                         if n < 0 {
@@ -446,7 +484,8 @@ fn lex(src: &str) -> Vec<Token> {
                 continue;
             }
 
-            // Constante connue : elle s'utilise comme un nombre
+            // Nom connu : une constante s'utilise comme un nombre
+            // (une variable donne ici une erreur explicite)
             if consts.contains_key(&word) {
                 i = start;
                 let n = parse_term(&chars, &mut i, line, false, &consts);
@@ -709,6 +748,7 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
     });
 
     writeln!(out, "// Fichier généré automatiquement par bfc-rs. Ne pas éditer à la main.")?;
+    writeln!(out, "#![allow(unused_assignments)]")?;
     if uses_input {
         writeln!(out, "use std::io::{{self, BufRead, Read, Write}};")?;
     } else {
@@ -744,18 +784,21 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
                     writeln!(out, "    tape[ptr] = tape[ptr].wrapping_sub({});", -op.arg)?;
                 }
             }
-            OpKind::Move => {
-                // wrapping pour rester cohérent avec le comportement "tore" classique de BF
-                if op.arg > 0 {
-                    writeln!(out, "    ptr = (ptr + {}) % {};", op.arg, TAPE_SIZE)?;
-                } else {
-                    writeln!(
-                        out,
+            
+                OpKind::Move => {
+                    // wrapping pour rester cohérent avec le comportement "tore" classique de BF
+                    if op.arg > 0 {
+                        writeln!(out, "    ptr = (ptr + {}) % {};", op.arg, TAPE_SIZE)?;
+                    } else {
+                        let back = (-op.arg) as usize % TAPE_SIZE;
+                        writeln!(
+                            out,
                         "    ptr = (ptr + {} - {}) % {};",
-                        TAPE_SIZE, -op.arg, TAPE_SIZE
+                        TAPE_SIZE, back, TAPE_SIZE
                     )?;
                 }
             }
+
             OpKind::Out => {
                 writeln!(out, "    out.write_all(&[tape[ptr]]).unwrap();")?;
             }
