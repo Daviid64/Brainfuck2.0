@@ -1,169 +1,364 @@
-# bfc-rs — Compilateur Brainfuck → Rust → binaire
+# bfc-rs : Brainfuck 2.0
 
-`bfc-rs` compile du code Brainfuck (`.bf`) vers un binaire natif, en passant
-par une étape intermédiaire de génération de code **Rust** compilé ensuite
-par `rustc`.
+`bfc-rs` est un compilateur pour un **Brainfuck étendu**, écrit en Rust. Il lit un programme `.bf`, le traduit en code Rust optimisé, puis appelle `rustc` pour produire un exécutable natif.
+
+Le langage garde le modèle du Brainfuck (une bande mémoire, un pointeur, des boucles) et y ajoute des raccourcis pour écrire plus vite : répétitions, valeurs, calculs, textes, constantes, variables.
 
 ```
-fichier.bf → vérification syntaxe → IR optimisé → code Rust généré → rustc -O → binaire natif
+programme.bf  →  lexeur  →  IR optimisé  →  code Rust  →  rustc  →  exécutable
 ```
 
-C'est l'équivalent, en Rust, d'un compilateur BF → C classique : au lieu
-d'interpréter chaque caractère du source un par un, le programme :
-
-1. fusionne les répétitions (`+++++`, `>>>`, ...) en une seule opération,
-2. reconnaît des motifs Brainfuck classiques (`[-]`, `[>]`, `[<]`) et les
-   remplace par des opérations directes,
-3. traduit le tout en code Rust lisible,
-4. délègue l'optimisation finale et la génération de binaire à `rustc -O`.
-
-## Installation / prérequis
-
-- `rustc` et `cargo` installés (`rustc --version` doit fonctionner).
-- Aucune dépendance externe : le projet n'utilise que la bibliothèque
-  standard.
-
-```bash
-cd bfc-rs
-cargo build --release
-# le binaire est dans target/release/bfc
-```
+---
 
 ## Utilisation
 
-```bash
-bfc <source.bf> [-o output] [--keep-rs] [--stats] [--emit-rs]
-```
+### Prérequis
 
-| Option         | Effet                                                        |
-|----------------|---------------------------------------------------------------|
-| `-o <nom>`     | Nom du binaire de sortie (défaut : `a.out`)                   |
-| `--keep-rs`    | Conserve le fichier `.rs` intermédiaire à côté du source       |
-| `--stats`      | Affiche les statistiques d'optimisation (instructions brutes vs IR) |
-| `--emit-rs`    | Génère uniquement le code Rust, sans appeler `rustc`           |
-| `--help`       | Affiche l'aide                                                 |
+[Rust](https://rustup.rs) (le compilateur appelle `rustc`).
 
-### Exemples
-
-```bash
-# Compiler et exécuter Hello World
-bfc examples/hello.bf -o hello
-./hello
-
-# Voir les optimisations appliquées
-bfc examples/mult.bf -o mult --stats
-
-# Inspecter le code Rust généré sans compiler
-bfc examples/cat.bf --emit-rs
-cat examples/cat.rs
-```
-
-## Comment fonctionne le compilateur
-
-### 1. Lecture et vérification (`read_file`, `check_brackets`)
-
-Le fichier source est chargé en mémoire, puis un premier passage vérifie
-que les crochets `[` et `]` sont bien équilibrés (profondeur qui ne descend
-jamais sous zéro, et qui revient à zéro à la fin). En cas d'erreur, le
-programme s'arrête immédiatement avec un message explicite.
-
-### 2. Représentation intermédiaire (IR)
-
-Le cœur du compilateur repose sur l'enum `OpKind`, qui représente les
-instructions Brainfuck sous une forme plus riche que le texte brut :
-
-| `OpKind`  | Signification                                              |
-|-----------|--------------------------------------------------------------|
-| `Add`     | incrémente/décrémente la cellule courante (fusion de `+`/`-`) |
-| `Move`    | déplace le pointeur (fusion de `>`/`<`)                       |
-| `Out`     | `.` — écrit la cellule courante sur la sortie standard         |
-| `In`      | `,` — lit un octet depuis l'entrée standard                    |
-| `Jz`      | `[` — début de boucle (saute si la cellule vaut 0)              |
-| `Jnz`     | `]` — fin de boucle (reboucle si la cellule est non nulle)      |
-| `Clear`   | motif `[-]` optimisé : met la cellule à 0 directement           |
-| `ScanR`   | motif `[>]` optimisé : avance jusqu'à une cellule nulle          |
-| `ScanL`   | motif `[<]` optimisé : recule jusqu'à une cellule nulle          |
-
-### 3. Compilation vers IR (`compile_to_ir`)
-
-Le parsing effectue plusieurs optimisations directement à la volée :
-
-- **Fusion d'instructions répétées** : `+++++` devient un seul `Add(5)` au
-  lieu de cinq opérations séparées. Idem pour `>>>` → `Move(3)`.
-- **Reconnaissance de motifs** : `[-]`, `[>]` et `[<]` sont remplacés par
-  des opérations directes (`Clear`, `ScanR`, `ScanL`) au lieu d'être
-  compilés comme des boucles génériques.
-- **Gestion des boucles** : une pile (`loop_stack`) associe à chaque `[`
-  un identifiant unique, réutilisé par le `]` correspondant. Comme les
-  boucles Brainfuck sont toujours parfaitement imbriquées, ces
-  identifiants ne sont en réalité même pas nécessaires pour la génération
-  Rust (contrairement à la version C historique qui utilisait des `goto`
-  avec labels) : chaque `Jz`/`Jnz` se traduit directement par un bloc
-  `while { ... }` imbriqué.
-
-### 4. Génération de code Rust (`gen_rust`)
-
-Chaque instruction IR est traduite en Rust idiomatique :
-
-- `Add` / `Move` → arithmétique **wrapping** (`wrapping_add`,
-  `wrapping_sub`) pour reproduire le comportement modulo-256 d'un
-  `unsigned char` en C, et un pointeur qui boucle sur le ruban (`% TAPE_SIZE`).
-- `Out` → `out.write_all(&[tape[ptr]])` via un `BufWriter` pour l'efficacité.
-- `In` → lecture d'un octet ; en cas d'EOF, la cellule est mise à **0**
-  (convention standard qui permet aux boucles du type `,[.,]` de se
-  terminer proprement).
-- `Jz` / `Jnz` → `while tape[ptr] != 0 { ... }` (pas de `goto` nécessaire :
-  Rust n'en a pas, et les `while` imbriqués suffisent puisque les boucles
-  BF sont toujours bien parenthésées).
-- `Clear` → `tape[ptr] = 0;`
-- `ScanR` / `ScanL` → boucle `while tape[ptr] != 0 { ptr = ... }`.
-
-Le générateur évite aussi les avertissements `rustc` inutiles : `use ...
-Read` et `let mut stdin_lock` ne sont émis que si le programme utilise
-réellement `,` (entrée), et `ptr` n'est déclaré `mut` que si le programme
-déplace effectivement le pointeur.
-
-### 5. Compilation finale (`main`)
-
-Sans `--emit-rs`, le fichier Rust généré est écrit dans
-`/tmp/bfc_<pid>.rs`, compilé avec `rustc -O -o <sortie> <fichier.rs>`, puis
-supprimé (sauf si `--keep-rs`, auquel cas il est renommé et conservé à
-côté du fichier source).
-
-## Différences avec une version C (gcc)
-
-| Aspect                  | Backend C (gcc)                          | Backend Rust (rustc) — ce projet         |
-|--------------------------|-------------------------------------------|--------------------------------------------|
-| Boucles `Jz`/`Jnz`        | `goto` + labels                            | `while` imbriqués (pas de `goto` en Rust)   |
-| Arithmétique des cellules | `unsigned char` (wrap natif)               | `wrapping_add`/`wrapping_sub` explicites    |
-| Accès au ruban            | pas de vérification de bornes              | bornes vérifiées à chaque accès (sûr, léger coût) |
-| Backend de compilation    | `gcc -O2`                                  | `rustc -O`                                  |
-
-## Exemples fournis (`examples/`)
-
-- **`hello.bf`** — le classique "Hello World!" en Brainfuck. Démontre
-  la fusion des `+`/`-`/`>`/`<` et les boucles imbriquées.
-- **`mult.bf`** — calcule `8 × 9` et affiche le résultat comme un octet
-  brut (72). Démontre les boucles imbriquées avec cellule de sauvegarde
-  et le motif `[-]` (optimisé en `Clear`).
-- **`cat.bf`** — programme `cat` minimal (`,[.,]`) qui recopie l'entrée
-  standard sur la sortie standard jusqu'à EOF. Démontre `,` et `.` ainsi
-  que la gestion de fin d'entrée.
-
-> ⚠️ **Piège classique des commentaires en Brainfuck** : Brainfuck n'a
-> aucune syntaxe de commentaire dédiée — tout caractère qui n'est pas l'un
-> des huit symboles (`+ - < > [ ] . ,`) est simplement ignoré. Cela veut
-> dire qu'un commentaire en prose contenant un point (`.`) ou une virgule
-> (`,`) sera interprété comme une vraie instruction (`Out`/`In`) ! Pour
-> cette raison, les fichiers `.bf` de ce projet ne contiennent **que** du
-> code, sans aucune prose explicative mêlée au source.
-
-## Tester rapidement
+### Construire le compilateur
 
 ```bash
 cargo build --release
-./target/release/bfc examples/hello.bf -o /tmp/hello && /tmp/hello
-./target/release/bfc examples/mult.bf -o /tmp/mult && ./tmp/mult | od -An -tu1
-./target/release/bfc examples/cat.bf -o /tmp/cat && echo -n "salut" | /tmp/cat
-bfc examples/cat.bf -o cat
+cp target/release/bfc .
 ```
+
+### Compiler et lancer un programme
+
+```bash
+./bfc examples/bonjour.bf -o bonjour
+./bonjour
+```
+
+### Options
+
+| Option | Effet |
+|---|---|
+| `-o <nom>` | nom de l'exécutable (par défaut `a.out`) |
+| `--stats` | affiche les instructions brutes, les instructions après optimisation et le taux de réduction |
+| `--emit-rs` | génère seulement le code Rust (`programme.rs`), sans compiler |
+| `--keep-rs` | conserve le fichier `.rs` intermédiaire |
+| `--help` | affiche l'aide |
+
+---
+
+## Le modèle mémoire
+
+- Une **bande** de **30 000 cases**, toutes à 0 au départ.
+- Chaque case est un octet : une valeur de **0 à 255**. Elle repasse à 0 après 255 (et à 255 après 0).
+- Un **pointeur** indique la case courante. La bande est **circulaire** : après la dernière case, on revient à la première.
+
+```
+cases :   [ 5 ] [ 0 ] [ 7 ] [ 0 ] ...
+            0     1     2     3
+                        ↑
+                     pointeur
+```
+
+---
+
+## Les 8 instructions du Brainfuck standard
+
+| Symbole | Effet |
+|---|---|
+| `+` | ajoute 1 à la case courante |
+| `-` | retire 1 à la case courante |
+| `>` | déplace le pointeur d'une case vers la droite |
+| `<` | déplace le pointeur d'une case vers la gauche |
+| `.` | affiche la case courante (comme un caractère) |
+| `,` | lit un caractère au clavier et le met dans la case courante (0 en fin d'entrée) |
+| `[` | si la case vaut 0, saute après le `]` correspondant |
+| `]` | si la case n'est pas 0, revient après le `[` correspondant |
+
+Exemple : afficher `A` (8 × 8 + 1 = 65).
+
+```
+++++++++[>++++++++<-]>+.
+```
+
+---
+
+## Les extensions
+
+### Commentaires : `//`
+
+Tout ce qui suit `//` jusqu'à la fin de la ligne est ignoré.
+
+```
+72=.        // affiche H
+```
+
+> Les caractères `"`, `'`, `(`, `#`, `=`, les chiffres et les mots ont un sens dans le code. **Écrivez vos remarques dans des `//`**, pas entre les instructions.
+
+### Répétition : `n` devant une instruction
+
+Un nombre collé devant une instruction la répète. Instructions répétables : `+ - < > . , $ @`.
+
+| Écriture | Équivaut à |
+|---|---|
+| `12+` | `++++++++++++` |
+| `5>` | `>>>>>` |
+| `3.` | `...` |
+
+```
+65=3.       // affiche AAA
+```
+
+### Affecter une valeur : `n=`
+
+`n=` met la case courante à la valeur `n`, quelle que soit sa valeur précédente. `=` tout seul met la case à 0.
+
+```
+72=.        // affiche H
+=           // case remise à 0
+(0-1)=      // case à 255 (le résultat est ramené entre 0 et 255)
+```
+
+### Caractères : `'A'`
+
+Entre apostrophes, un caractère ASCII devient son code. On peut l'utiliser partout où un nombre est attendu.
+
+| Écriture | Valeur |
+|---|---|
+| `'A'` | 65 |
+| `'\n'` | 10 |
+| `'\''` | 39 |
+
+```
+'A'=.       // affiche A
+```
+
+### Calculs à la compilation
+
+Les calculs sont effectués par le compilateur. Le programme généré ne contient que le résultat.
+
+| Opérateur | Sens | Où l'écrire |
+|---|---|---|
+| `*` `/` `%` | multiplication, division entière, reste | collés aux nombres : `7*10` |
+| `+` `-` | addition, soustraction | **uniquement entre parenthèses** : `(7+3)` |
+| `( )` | regroupement | les espaces sont autorisés dedans |
+
+```
+7*10=.              // 70 est la lettre F
+('A'+1)=.           // B
+(2*3)+              // répète le + six fois
+```
+
+Pourquoi des parenthèses pour `+` et `-` ? Parce que `7+` veut déjà dire « répéter le `+` sept fois ».
+
+Notes :
+- `//` n'est jamais une division : c'est un commentaire. Écrivez `10/2`.
+- Il n'y a pas de moins unaire : pour un nombre négatif, écrivez `(0-5)`.
+- Les calculs utilisent des entiers de 64 bits signés. La division par zéro et les dépassements donnent une erreur.
+
+### Afficher un nombre : `#`
+
+`#nombre.` écrit le nombre **en chiffres** (c'est le `.` qui déclenche l'affichage). Cela fonctionne aussi avec un calcul ou une constante.
+
+```
+#50.                // affiche 50
+#7*10.              // affiche 70
+#(2+3)*4.           // affiche 20
+#(0-5).             // affiche -5
+#123456789012345678901234567890.   // taille illimitée pour un nombre écrit tel quel
+```
+
+Sans le `.` final, rien n'est affiché.
+
+### Afficher un texte : `"..."`
+
+`"texte".` écrit le texte (le `.` final est obligatoire). Les accents fonctionnent.
+
+```
+"Bonjour le monde !\n".
+```
+
+| Séquence | Caractère |
+|---|---|
+| `\n` | retour à la ligne |
+| `\t` | tabulation |
+| `\r` | retour chariot |
+| `\0` | octet nul |
+| `\"` | guillemet |
+| `\'` | apostrophe |
+| `\\` | antislash |
+
+Un `//` dans un texte n'est pas un commentaire.
+
+### Chaînes en mémoire : `$` et `@`
+
+| Instruction | Effet |
+|---|---|
+| `$` | affiche les cases à partir de la case courante, jusqu'à la première case à 0 |
+| `@` | lit une ligne au clavier et la range à partir de la case courante, suivie d'un 0 (le pointeur ne bouge pas) |
+
+```
+@$              // lit une ligne, puis la réaffiche
+```
+
+### Aller directement à une case : `P -> case`
+
+`P -> 17` place le pointeur sur la case 17, sans compter les `>` ni les `<`. On peut aussi écrire un calcul, une constante ou une variable.
+
+```
+P -> 2 72=
+P -> 3 105=
+P -> 2 $            // affiche : Hi
+```
+
+Les espaces autour de `->` sont facultatifs. Un numéro supérieur à 29 999 fait le tour de la bande.
+
+### Constantes : `C:nom=valeur`
+
+Une constante donne un **nom à une valeur connue à la compilation**. Elle ne peut pas être redéfinie.
+
+```
+C:taille=10*4
+C:lettre='A'
+C:double=taille*2        // une constante peut utiliser les précédentes
+
+#taille. 10=.            // affiche 40
+(lettre+2)=. 10=.        // affiche C
+```
+
+On utilise le nom partout où un nombre est attendu : `nom=`, `nom+`, `#nom.`, `P -> nom`, dans un calcul `(nom+1)`.
+
+La valeur peut être un nombre, un caractère `'A'` ou un calcul. Un mot qui n'est pas défini est un simple commentaire.
+
+### Variables : `V:nom=valeur`
+
+Une variable donne un **nom à une case mémoire**. Le compilateur choisit la case : la première variable prend la case 0, la suivante la case 1, et ainsi de suite.
+
+```
+V:a=72              // case 0
+V:b=105             // case 1
+V:c=10              // case 2
+V:fin=0             // case 3 : le zéro qui termine la chaîne
+
+P -> a $            // affiche : Hi + retour à la ligne
+P -> b 33=          // modifie la variable b
+P -> a $            // affiche : H! + retour à la ligne
+```
+
+- Une déclaration place le pointeur **sur la variable** qu'elle vient de créer.
+- Pour se placer sur une variable : `P -> nom`.
+- Une variable s'initialise toujours (`=valeur` est obligatoire).
+- On ne peut pas utiliser le nom d'une variable comme un nombre (`(a+1)` donne une erreur) : une variable est une case qui change pendant l'exécution.
+- Les variables occupent les cases 0, 1, 2… Si vous utilisez aussi des cases de travail avec `>` et `<`, prenez-les **après** la dernière variable (par exemple `P -> 100`).
+
+Les noms de constantes et de variables sont uniques. `C`, `P` et `V` sont réservés.
+
+---
+
+## Exemples complets
+
+### Texte et nombres
+
+```
+"Résultat : ".#7*6.  10=.      // Résultat : 42
+```
+
+### Boucle de multiplication
+
+```
++++++++++[->+++++++<]>++.      // 9 × 7 + 2 = 65 : affiche A
+```
+
+### Deux lettres avec `P ->`
+
+```
+P -> 2 72=
+P -> 3 105=
+P -> 2 $                       // Hi
+```
+
+### Écho d'une ligne
+
+```
+@$
+```
+
+### Variables en chaîne
+
+```
+C:base=65
+V:a=72
+V:b=105
+V:c=10
+V:fin=0
+V:d=(base+1)
+
+P -> a $                       // Hi
+P -> d .  10=.                 // B
+```
+
+---
+
+## Optimisations automatiques
+
+Le compilateur applique ces optimisations sans changer le comportement du programme :
+
+| Optimisation | Exemple |
+|---|---|
+| fusion des `+`/`-` et des `<`/`>` | `+++--` devient « ajouter 1 » |
+| remise à zéro | `[-]` et `[+]` deviennent « case = 0 » |
+| recherche d'une case nulle | `[>]` et `[<]` |
+| boucles de multiplication et de copie | `[->+<]` ou `[->++<]` deviennent une seule opération |
+
+Utilisez `--stats` pour voir le gain :
+
+```bash
+./bfc programme.bf --stats --emit-rs
+```
+
+---
+
+## Messages d'erreur
+
+Les erreurs indiquent le numéro de ligne.
+
+| Message | Cause |
+|---|---|
+| `']' sans '['` / `'[' non fermé(s)` | crochets mal appariés |
+| `chaîne non fermée` | guillemet final manquant |
+| `caractère non fermé` / `caractère vide ''` | apostrophe mal fermée |
+| `séquence d'échappement inconnue` | un `\x` non géré dans un texte |
+| `division par zéro` / `modulo par zéro` | calcul invalide |
+| `parenthèse fermante ')' manquante` | parenthèse oubliée |
+| `répétition trop grande` | plus de 1 000 000 de répétitions |
+| `'x' est déjà défini (ligne N)` | nom de constante ou de variable réutilisé |
+| `constante inconnue : 'x'` | nom utilisé sans définition |
+| `'x' est une variable : utilisez 'P -> x'` | variable utilisée comme un nombre |
+| `'C' est un nom réservé` | nom interdit |
+
+---
+
+## Points d'attention
+
+- **Les commentaires** : tout ce qui est écrit entre les instructions est interprété (chiffres, `"`, `'`, `(`, `=`, `#`, mots définis). Mettez vos remarques après `//`.
+- **Les espaces** : `7*10` ne doit pas contenir d'espaces hors parenthèses. Pour une répétition ou une affectation, le nombre doit être collé à l'instruction (`3.` et non `3 .`).
+- **Un texte ou un nombre sans `.`** derrière n'affiche rien.
+- **`$` s'arrête au premier 0** : placez un 0 après la dernière lettre (par exemple `V:fin=0`).
+- **Les valeurs** des cases restent entre 0 et 255, quel que soit le calcul.
+- **Compatibilité avec le Brainfuck standard** : un programme qui ne contient que les 8 instructions fonctionne. Mais les anciens commentaires écrits au milieu du code peuvent changer de sens avec les extensions ci-dessus.
+- Maximum : 1 024 boucles imbriquées.
+
+---
+
+## Organisation du projet
+
+| Chemin | Contenu |
+|---|---|
+| `src/main.rs` | le compilateur |
+| `examples/` | programmes d'exemple et cas d'erreur |
+| `build.sh` | compile, copie le compilateur et lance les tests |
+| `tests.sh` | compare le code généré par le compilateur actuel (`./bfc`) avec une version de référence (`./bfc_avant`) |
+
+Le compilateur suit ces étapes dans `src/main.rs` :
+
+1. `lex` : découpe le programme en éléments (avec numéros de ligne), gère commentaires, nombres, calculs, textes, constantes, variables.
+2. `check_brackets` : vérifie les crochets.
+3. `lower` puis `compile_to_ir` : produit l'IR (une liste d'instructions simples).
+4. `optimize_loops` : transforme les boucles de multiplication.
+5. `gen_rust` : écrit le code Rust.
+6. `rustc` : produit l'exécutable.
