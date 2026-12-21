@@ -7,6 +7,24 @@ const MAX_NESTED_LOOPS: usize = 1024;
 const TAPE_SIZE: usize = 30000;
 const MAX_REPEAT: usize = 1_000_000;
 
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Instr(char),         // + - < > [ ] . , $ @
+    Repeat(usize, char), // 12+  (répétition)
+    Set(usize),          // 72=  (affectation)
+    Clear,               // =    (mettre la case à 0)
+    PrintNum(String),    // #50. (afficher un nombre)
+    Goto(usize),         // P -> 17
+}
+
+struct Token {
+    tok: Tok,
+    line: usize,         // numéro de ligne, pour les messages d'erreur
+}
+
+const REPEATABLE: &str = "+-<>.,$@";
+const BF_CHARS: &str = "+-<>[].,$@";
+
 #[derive(Clone, Copy, Debug)]
 enum OpKind {
     Add,
@@ -61,105 +79,173 @@ fn read_file(path: &str) -> String {
     content
 }
 
-/* ── Préfixes de répétition (12+) et affectation (72=) ── */
-fn expand_repeats(src: &str) -> String {
-    let chars: Vec<char> = src.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() {
-            // On lit tout le nombre (ex. "72")
-            let mut n: usize = 0;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                n = n
-                    .saturating_mul(10)
-                    .saturating_add(chars[i].to_digit(10).unwrap() as usize);
-                i += 1;
-            }
-
-            if i < chars.len() && chars[i] == '=' {
-                // Affectation : 72= met la case courante à 72
-                out.push_str("[-]");
-                for _ in 0..(n % 256) {
-                    out.push('+');
-                }
-                i += 1;
-            } else if i < chars.len() && "+-<>.,$@".contains(chars[i]) {
-                // Répétition : 12+ répète le + douze fois
-                if n > MAX_REPEAT {
-                    eprintln!("Erreur : répétition trop grande ({} > {})", n, MAX_REPEAT);
-                    exit(1);
-                }
-                for _ in 0..n {
-                    out.push(chars[i]);
-                }
-                i += 1;
-            }
-            // sinon : chiffres ignorés (commentaire)
-        } else if chars[i] == '=' {
-            // = tout seul : met la case à 0
-            out.push_str("[-]");
-            i += 1;
-        } else if chars[i] == '#' {
-            // ← VOTRE NOUVEAU BLOC ICI
-            // #10 : on recopie le # et ses chiffres tels quels, sans les interpréter
-            out.push('#');
-            i += 1;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                out.push(chars[i]);
-                i += 1;
-            }
-
-        } else if chars[i] == 'P' {
-    // P -> 17 : aller directement à la case 17
-    let mut j = i + 1;
-    while j < chars.len() && chars[j] == ' ' { j += 1; }
-    if j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] == '>' {
-        j += 2;
-        while j < chars.len() && chars[j] == ' ' { j += 1; }
-        let start = j;
-        while j < chars.len() && chars[j].is_ascii_digit() { j += 1; }
-        if j > start {
-            let num: String = chars[start..j].iter().collect();
-            out.push('^');
-            out.push_str(&num);
-            out.push(' ');            // sépare le nombre de ce qui suit
-            i = j;
-            continue;
-        }
+fn parse_num(digits: &[char]) -> usize {
+    let mut n: usize = 0;
+    for d in digits {
+        n = n.saturating_mul(10).saturating_add(d.to_digit(10).unwrap() as usize);
     }
-    // Pas une vraie instruction : ce P est un commentaire
-    i += 1;
-
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
+    n
 }
 
-/* ── Vérification des crochets ── */
-fn check_brackets(src: &str) {
-    let mut depth = 0i64;
-    for (i, c) in src.chars().enumerate() {
-        match c {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth < 0 {
-                    eprintln!("Erreur : ']' sans '[' à la position {}", i);
+/* ── Lexeur : découpe le programme en éléments ── */
+fn lex(src: &str) -> Vec<Token> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut i = 0;
+    let mut line = 1;
+
+    while i < chars.len() {
+        let c = chars[i];
+
+        // Retour à la ligne
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+
+        // Commentaire : // jusqu'à la fin de la ligne
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Nombre : 72= (affectation) ou 12+ (répétition)
+        if c.is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let n = parse_num(&chars[start..i]);
+            if i < chars.len() && chars[i] == '=' {
+                tokens.push(Token { tok: Tok::Set(n), line });
+                i += 1;
+            } else if i < chars.len() && REPEATABLE.contains(chars[i]) {
+                if n > MAX_REPEAT {
+                    eprintln!("Erreur ligne {} : répétition trop grande ({} > {})", line, n, MAX_REPEAT);
+                    exit(1);
+                }
+                tokens.push(Token { tok: Tok::Repeat(n, chars[i]), line });
+                i += 1;
+            }
+            // sinon : chiffres ignorés
+            continue;
+        }
+
+        // = tout seul : met la case à 0
+        if c == '=' {
+            tokens.push(Token { tok: Tok::Clear, line });
+            i += 1;
+            continue;
+        }
+
+        // #50. : affiche un nombre
+        if c == '#' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && j < chars.len() && chars[j] == '.' {
+                let digits: String = chars[start..j].iter().collect();
+                let trimmed = digits.trim_start_matches('0');
+                let text = if trimmed.is_empty() { "0".to_string() } else { trimmed.to_string() };
+                tokens.push(Token { tok: Tok::PrintNum(text), line });
+                i = j + 1;
+            } else {
+                i = j; // # et chiffres ignorés
+            }
+            continue;
+        }
+
+        // P -> 17 : aller directement à la case 17
+        if c == 'P' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] == '>' {
+                j += 2;
+                while j < chars.len() && chars[j] == ' ' {
+                    j += 1;
+                }
+                let start = j;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    tokens.push(Token { tok: Tok::Goto(parse_num(&chars[start..j])), line });
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1; // ce P n'était pas une instruction
+            continue;
+        }
+
+        // Instruction Brainfuck simple
+        if BF_CHARS.contains(c) {
+            tokens.push(Token { tok: Tok::Instr(c), line });
+        }
+        // tout le reste est ignoré
+        i += 1;
+    }
+    tokens
+}
+
+fn check_brackets(tokens: &[Token]) {
+    let mut stack: Vec<usize> = Vec::new(); // lignes des '[' encore ouverts
+    for t in tokens {
+        match &t.tok {
+            Tok::Instr('[') => stack.push(t.line),
+            Tok::Instr(']') => {
+                if stack.pop().is_none() {
+                    eprintln!("Erreur ligne {} : ']' sans '['", t.line);
                     exit(1);
                 }
             }
             _ => {}
         }
     }
-    if depth != 0 {
-        eprintln!("Erreur : {} '[' non fermé(s)", depth);
+    if let Some(line) = stack.last() {
+        eprintln!("Erreur : {} '[' non fermé(s) (le dernier ligne {})", stack.len(), line);
         exit(1);
     }
+}
+
+/* ── Pont : éléments → texte noyau pour compile_to_ir ── */
+fn lower(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for t in tokens {
+        match &t.tok {
+            Tok::Instr(c) => out.push(*c),
+            Tok::Repeat(n, c) => {
+                for _ in 0..*n {
+                    out.push(*c);
+                }
+            }
+            Tok::Set(n) => {
+                out.push_str("[-]");
+                for _ in 0..(*n % 256) {
+                    out.push('+');
+                }
+            }
+            Tok::Clear => out.push_str("[-]"),
+            Tok::PrintNum(s) => {
+                out.push('#');
+                out.push_str(s);
+                out.push('.');
+            }
+            Tok::Goto(n) => {
+                out.push('^');
+                out.push_str(&n.to_string());
+                out.push(' ');
+            }
+        }
+    }
+    out
 }
 
 /* ── Compilation vers IR optimisé ── */
@@ -543,8 +629,9 @@ fn main() {
         exit(1);
     });
 
-    let src = expand_repeats(&read_file(&src_path));
-    check_brackets(&src);
+    let tokens = lex(&read_file(&src_path));
+    check_brackets(&tokens);
+    let src = lower(&tokens);
 
     let mut prog = compile_to_ir(&src);
     prog.ops = optimize_loops(&prog.ops);
