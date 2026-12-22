@@ -21,6 +21,15 @@ enum Rhs {
     Num(u8),     // un nombre (ou une constante, ou un calcul) connu à la compilation
 }
 
+/// Une condition : src <comparaison> rhs
+/// cmp : 'e' ==   'n' !=   'l' <   'g' >   'L' <=   'G' >=
+#[derive(Clone, Copy, Debug)]
+struct Cond {
+    src: usize,
+    cmp: char,
+    rhs: Rhs,
+}
+
 /// Un calcul : dst = src <op> rhs
 #[derive(Clone, Copy, Debug)]
 struct Calc {
@@ -41,6 +50,9 @@ enum Tok {
     PrintCell(Option<usize>), // #age. (Some(case)) ou #. (None = case courante)
     Copy(usize, usize),  // age -> copie  (case source, case destination)
     Calc(usize, char, Rhs, usize), // a + b -> total  (source, opération, opérande, destination)
+    If(usize, char, Rhs), // si a < b   (variable, comparaison, opérande)
+    Else,                 // sinon
+    End,                  // fin
 }
 
 struct Token {
@@ -70,6 +82,9 @@ enum OpKind {
     PrintCell,
     Copy,
     Calc,
+    If,
+    Else,
+    EndIf,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,11 +98,12 @@ struct Program {
     ops: Vec<Op>,
     numbers: Vec<String>,
     calcs: Vec<Calc>,
+    conds: Vec<Cond>,
 }
 
 impl Program {
     fn new() -> Self {
-        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new() }
+        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new() }
     }
 
     fn emit(&mut self, kind: OpKind, arg: i32) {
@@ -293,6 +309,27 @@ fn parse_sum(chars: &[char], i: &mut usize, line: usize, consts: &Consts) -> i64
     value
 }
 
+/// Deuxième opérande d'un calcul ou d'une condition
+enum Operand {
+    Cell(usize), // une variable
+    Value(i64),  // un nombre, une constante, un caractère ou un calcul
+}
+
+fn read_operand(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Operand {
+    if *j < chars.len() && (chars[*j].is_alphabetic() || chars[*j] == '_') {
+        let mut k = *j;
+        while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+            k += 1;
+        }
+        let name: String = chars[*j..k].iter().collect();
+        if let Some((Name::Var(a), _)) = consts.get(&name) {
+            *j = k;
+            return Operand::Cell(*a);
+        }
+    }
+    Operand::Value(parse_term(chars, j, line, false, consts))
+}
+
 /// Lit le nom de la variable de destination (après "->") et renvoie sa case.
 fn read_dest(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> usize {
     skip_spaces(chars, j);
@@ -486,7 +523,7 @@ fn lex(src: &str) -> Vec<Token> {
                     i += 1;
                 }
                 let name: String = chars[name_start..i].iter().collect();
-                if name == "C" || name == "P" || name == "V" {
+                if ["C", "P", "V", "si", "sinon", "fin"].contains(&name.as_str()) {
                     lex_error(line, &format!("'{}' est un nom réservé", name));
                 }
                 if let Some(&(_, prev)) = consts.get(&name) {
@@ -560,6 +597,73 @@ fn lex(src: &str) -> Vec<Token> {
                 continue;
             }
 
+            // Conditions : si a < b ... sinon ... fin
+            if word == "sinon" {
+                tokens.push(Token { tok: Tok::Else, line });
+                continue;
+            }
+            if word == "fin" {
+                tokens.push(Token { tok: Tok::End, line });
+                continue;
+            }
+            if word == "si" {
+                let mut j = i;
+                skip_spaces(&chars, &mut j);
+
+                // 1. une variable
+                let name_start = j;
+                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                let first: String = chars[name_start..j].iter().collect();
+                let src = match consts.get(&first) {
+                    Some((Name::Var(a), _)) => *a,
+                    Some(_) => lex_error(
+                        line,
+                        &format!("'{}' est une constante : après 'si', écrivez d'abord une variable", first),
+                    ),
+                    None if first.is_empty() || first.starts_with(|c: char| c.is_ascii_digit()) => {
+                        lex_error(line, "variable attendue après 'si' (exemple : si a < b)")
+                    }
+                    None => lex_error(line, &format!("variable inconnue : '{}'", first)),
+                };
+
+                // 2. une comparaison : == != <= >= < >
+                skip_spaces(&chars, &mut j);
+                let two: String = chars[j..(j + 2).min(chars.len())].iter().collect();
+                let (cmp, len) = if two == "==" {
+                    ('e', 2)
+                } else if two == "!=" {
+                    ('n', 2)
+                } else if two == "<=" {
+                    ('L', 2)
+                } else if two == ">=" {
+                    ('G', 2)
+                } else if j < chars.len() && chars[j] == '<' {
+                    ('l', 1)
+                } else if j < chars.len() && chars[j] == '>' {
+                    ('g', 1)
+                } else {
+                    lex_error(line, "comparaison attendue après la variable : ==, !=, <, >, <= ou >=")
+                };
+                j += len;
+
+                // 3. une variable ou un nombre
+                skip_spaces(&chars, &mut j);
+                let rhs = match read_operand(&chars, &mut j, line, &consts) {
+                    Operand::Cell(a) => Rhs::Cell(a),
+                    Operand::Value(v) => {
+                        if !(0..=255).contains(&v) {
+                            lex_error(line, "la valeur comparée doit être comprise entre 0 et 255");
+                        }
+                        Rhs::Num(v as u8)
+                    }
+                };
+                tokens.push(Token { tok: Tok::If(src, cmp, rhs), line });
+                i = j;
+                continue;
+            }
+
             // Nom connu : une constante s'utilise comme un nombre
             // (une variable donne ici une erreur explicite)
             if consts.contains_key(&word) {
@@ -603,22 +707,9 @@ fn lex(src: &str) -> Vec<Token> {
                         skip_spaces(&chars, &mut j);
 
                         // deuxième opérande : une variable, ou un nombre / une constante / un calcul
-                        let mut rhs_var: Option<usize> = None;
-                        if j < chars.len() && (chars[j].is_alphabetic() || chars[j] == '_') {
-                            let mut k = j;
-                            while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
-                                k += 1;
-                            }
-                            let n2: String = chars[j..k].iter().collect();
-                            if let Some((Name::Var(a), _)) = consts.get(&n2) {
-                                rhs_var = Some(*a);
-                                j = k;
-                            }
-                        }
-                        let rhs = match rhs_var {
-                            Some(a) => Rhs::Cell(a),
-                            None => {
-                                let v = parse_term(&chars, &mut j, line, false, &consts);
+                        let rhs = match read_operand(&chars, &mut j, line, &consts) {
+                            Operand::Cell(a) => Rhs::Cell(a),
+                            Operand::Value(v) => {
                                 if (op == '/' || op == '%') && !(1..=255).contains(&v) {
                                     lex_error(line, "le diviseur doit être compris entre 1 et 255");
                                 }
@@ -655,21 +746,58 @@ fn lex(src: &str) -> Vec<Token> {
 }
 
 fn check_brackets(tokens: &[Token]) {
-    let mut stack: Vec<usize> = Vec::new(); // lignes des '[' encore ouverts
+    // pile des blocs ouverts : (genre, ligne, 'sinon' déjà vu ?)
+    // genre : '[' pour une boucle, 's' pour un "si"
+    let mut stack: Vec<(char, usize, bool)> = Vec::new();
     for t in tokens {
         match &t.tok {
-            Tok::Instr('[') => stack.push(t.line),
-            Tok::Instr(']') => {
-                if stack.pop().is_none() {
+            Tok::Instr('[') => stack.push(('[', t.line, false)),
+            Tok::Instr(']') => match stack.pop() {
+                None => {
                     eprintln!("Erreur ligne {} : ']' sans '['", t.line);
                     exit(1);
                 }
-            }
+                Some(('s', l, _)) => {
+                    eprintln!("Erreur ligne {} : ']' alors que le 'si' de la ligne {} n'est pas fermé (il manque 'fin')", t.line, l);
+                    exit(1);
+                }
+                Some(_) => {}
+            },
+            Tok::If(..) => stack.push(('s', t.line, false)),
+            Tok::Else => match stack.last_mut() {
+                Some(('s', l, seen)) => {
+                    if *seen {
+                        eprintln!("Erreur ligne {} : deuxième 'sinon' pour le 'si' de la ligne {}", t.line, l);
+                        exit(1);
+                    }
+                    *seen = true;
+                }
+                _ => {
+                    eprintln!("Erreur ligne {} : 'sinon' sans 'si'", t.line);
+                    exit(1);
+                }
+            },
+            Tok::End => match stack.pop() {
+                Some(('s', _, _)) => {}
+                Some(('[', l, _)) => {
+                    eprintln!("Erreur ligne {} : 'fin' alors que la boucle '[' de la ligne {} n'est pas fermée", t.line, l);
+                    exit(1);
+                }
+                _ => {
+                    eprintln!("Erreur ligne {} : 'fin' sans 'si'", t.line);
+                    exit(1);
+                }
+            },
             _ => {}
         }
     }
-    if let Some(line) = stack.last() {
-        eprintln!("Erreur : {} '[' non fermé(s) (le dernier à la ligne {})", stack.len(), line);
+    if let Some((kind, line, _)) = stack.last() {
+        if *kind == 's' {
+            eprintln!("Erreur : le 'si' de la ligne {} n'est jamais fermé (il manque 'fin')", line);
+        } else {
+            let n = stack.iter().filter(|(k, _, _)| *k == '[').count();
+            eprintln!("Erreur : {} '[' non fermé(s) (le dernier à la ligne {})", n, line);
+        }
         exit(1);
     }
 }
@@ -710,12 +838,28 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
             }
             Tok::PrintCell(None) => out.push_str("~ "),
             Tok::Calc(src, op, rhs, dst) => {
+                let code = match op {
+                    '+' => 'a',
+                    '-' => 's',
+                    '*' => 'm',
+                    '/' => 'd',
+                    _ => 'r',
+                };
                 let (kind, val) = match rhs {
                     Rhs::Cell(a) => ('c', *a),
                     Rhs::Num(n) => ('n', *n as usize),
                 };
-                out.push_str(&format!("?{},{},{}{},{} ", src, op, kind, val, dst));
+                out.push_str(&format!("?{}:{}:{}{}:{} ", src, code, kind, val, dst));
             }
+            Tok::If(src, cmp, rhs) => {
+                let (kind, val) = match rhs {
+                    Rhs::Cell(a) => ('c', *a),
+                    Rhs::Num(n) => ('n', *n as usize),
+                };
+                out.push_str(&format!("!{}:{}:{}{} ", src, cmp, kind, val));
+            }
+            Tok::Else => out.push_str("| "),
+            Tok::End => out.push_str("; "),
             Tok::Copy(src, dst) => {
                 out.push('&');
                 out.push_str(&src.to_string());
@@ -844,10 +988,17 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
             }
 
             '?' => {
-                // ?src,op,<c|n>valeur,dst  → un calcul
+                // ?src:op:<c|n>valeur:dst  → un calcul
                 let end = bytes[i..].iter().position(|&b| b == b' ').map(|k| i + k).unwrap_or(bytes.len());
                 let body = std::str::from_utf8(&bytes[i + 1..end]).unwrap();
-                let f: Vec<&str> = body.split(',').collect();
+                let f: Vec<&str> = body.split(':').collect();
+                let op = match f[1] {
+                    "a" => '+',
+                    "s" => '-',
+                    "m" => '*',
+                    "d" => '/',
+                    _ => '%',
+                };
                 let rhs = if f[2].starts_with('c') {
                     Rhs::Cell(f[2][1..].parse().unwrap())
                 } else {
@@ -855,7 +1006,7 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                 };
                 p.calcs.push(Calc {
                     src: f[0].parse().unwrap(),
-                    op: f[1].chars().next().unwrap(),
+                    op,
                     rhs,
                     dst: f[3].parse().unwrap(),
                 });
@@ -864,6 +1015,30 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                 i = end;
                 continue;
             }
+
+            '!' => {
+                // !src:cmp:<c|n>valeur  → début d'un "si"
+                let end = bytes[i..].iter().position(|&b| b == b' ').map(|k| i + k).unwrap_or(bytes.len());
+                let body = std::str::from_utf8(&bytes[i + 1..end]).unwrap();
+                let f: Vec<&str> = body.split(':').collect();
+                let rhs = if f[2].starts_with('c') {
+                    Rhs::Cell(f[2][1..].parse().unwrap())
+                } else {
+                    Rhs::Num(f[2][1..].parse().unwrap())
+                };
+                p.conds.push(Cond {
+                    src: f[0].parse().unwrap(),
+                    cmp: f[1].chars().next().unwrap(),
+                    rhs,
+                });
+                let index = (p.conds.len() - 1) as i32;
+                p.emit(OpKind::If, index);
+                i = end;
+                continue;
+            }
+
+            '|' => p.emit(OpKind::Else, 0),
+            ';' => p.emit(OpKind::EndIf, 0),
 
             '&' => {
                 // &src:dst  → copie de la case src dans la case dst
@@ -1133,6 +1308,29 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
                         }
                     }
                 }
+            }
+
+            OpKind::If => {
+                let c = p.conds[op.arg as usize];
+                let rhs = match c.rhs {
+                    Rhs::Cell(a) => format!("tape[{}]", a),
+                    Rhs::Num(n) => format!("{}u8", n),
+                };
+                let sym = match c.cmp {
+                    'e' => "==",
+                    'n' => "!=",
+                    'l' => "<",
+                    'g' => ">",
+                    'L' => "<=",
+                    _ => ">=",
+                };
+                writeln!(out, "    if tape[{}] {} {} {{", c.src, sym, rhs)?;
+            }
+            OpKind::Else => {
+                writeln!(out, "    }} else {{")?;
+            }
+            OpKind::EndIf => {
+                writeln!(out, "    }}")?;
             }
 
             OpKind::Copy => {
