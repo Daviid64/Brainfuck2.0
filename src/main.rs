@@ -14,6 +14,22 @@ enum Name {
 }
 type Consts = HashMap<String, (Name, usize)>; // nom → (sens, ligne de définition)
 
+/// Deuxième opérande d'un calcul : une variable (lue à l'exécution) ou un nombre connu
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rhs {
+    Cell(usize), // la case d'une variable
+    Num(u8),     // un nombre (ou une constante, ou un calcul) connu à la compilation
+}
+
+/// Un calcul : dst = src <op> rhs
+#[derive(Clone, Copy, Debug)]
+struct Calc {
+    src: usize,
+    op: char, // + - * / %
+    rhs: Rhs,
+    dst: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Instr(char),         // + - < > [ ] . , $ @
@@ -24,6 +40,7 @@ enum Tok {
     Goto(usize),         // P -> 17
     PrintCell(Option<usize>), // #age. (Some(case)) ou #. (None = case courante)
     Copy(usize, usize),  // age -> copie  (case source, case destination)
+    Calc(usize, char, Rhs, usize), // a + b -> total  (source, opération, opérande, destination)
 }
 
 struct Token {
@@ -52,6 +69,7 @@ enum OpKind {
     Goto,
     PrintCell,
     Copy,
+    Calc,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -64,11 +82,12 @@ struct Op {
 struct Program {
     ops: Vec<Op>,
     numbers: Vec<String>,
+    calcs: Vec<Calc>,
 }
 
 impl Program {
     fn new() -> Self {
-        Program { ops: Vec::new(), numbers: Vec::new() }
+        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new() }
     }
 
     fn emit(&mut self, kind: OpKind, arg: i32) {
@@ -272,6 +291,30 @@ fn parse_sum(chars: &[char], i: &mut usize, line: usize, consts: &Consts) -> i64
         value = r.unwrap_or_else(|| lex_error(line, "dépassement de capacité dans le calcul"));
     }
     value
+}
+
+/// Lit le nom de la variable de destination (après "->") et renvoie sa case.
+fn read_dest(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> usize {
+    skip_spaces(chars, j);
+    if *j >= chars.len() || !(chars[*j].is_alphabetic() || chars[*j] == '_') {
+        lex_error(line, "nom de variable attendu après '->'");
+    }
+    let start = *j;
+    while *j < chars.len() && (chars[*j].is_alphanumeric() || chars[*j] == '_') {
+        *j += 1;
+    }
+    let name: String = chars[start..*j].iter().collect();
+    match consts.get(&name) {
+        Some((Name::Var(a), _)) => *a,
+        Some(_) => lex_error(
+            line,
+            &format!("'{}' est une constante : on ne peut écrire que dans une variable", name),
+        ),
+        None => lex_error(
+            line,
+            &format!("variable inconnue : '{}' (déclarez-la avec V:{}=0)", name, name),
+        ),
+    }
 }
 
 /// Après une valeur n : "=" (affectation) ou une instruction (répétition)
@@ -533,26 +576,7 @@ fn lex(src: &str) -> Vec<Token> {
                     };
                     loop {
                         j += 2; // on passe "->"
-                        skip_spaces(&chars, &mut j);
-                        if j >= chars.len() || !(chars[j].is_alphabetic() || chars[j] == '_') {
-                            lex_error(line, "nom de variable attendu après '->'");
-                        }
-                        let name_start = j;
-                        while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
-                            j += 1;
-                        }
-                        let dname: String = chars[name_start..j].iter().collect();
-                        let dst = match consts.get(&dname) {
-                            Some((Name::Var(a), _)) => *a,
-                            Some(_) => lex_error(
-                                line,
-                                &format!("'{}' est une constante : on ne peut copier que vers une variable", dname),
-                            ),
-                            None => lex_error(
-                                line,
-                                &format!("variable inconnue : '{}' (déclarez-la avec V:{}=0)", dname, dname),
-                            ),
-                        };
+                        let dst = read_dest(&chars, &mut j, line, &consts);
                         tokens.push(Token { tok: Tok::Copy(src, dst), line });
                         src = dst;
                         // une autre flèche juste après ? (a -> b -> c)
@@ -566,6 +590,52 @@ fn lex(src: &str) -> Vec<Token> {
                     }
                     i = j;
                     continue;
+                }
+                // a + b -> total   (a doit être une variable)
+                if j < chars.len()
+                    && "+-*/%".contains(chars[j])
+                    && !(chars[j] == '/' && j + 1 < chars.len() && chars[j + 1] == '/')
+                {
+                    if let Some((Name::Var(src), _)) = consts.get(&word) {
+                        let src = *src;
+                        let op = chars[j];
+                        j += 1;
+                        skip_spaces(&chars, &mut j);
+
+                        // deuxième opérande : une variable, ou un nombre / une constante / un calcul
+                        let mut rhs_var: Option<usize> = None;
+                        if j < chars.len() && (chars[j].is_alphabetic() || chars[j] == '_') {
+                            let mut k = j;
+                            while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+                                k += 1;
+                            }
+                            let n2: String = chars[j..k].iter().collect();
+                            if let Some((Name::Var(a), _)) = consts.get(&n2) {
+                                rhs_var = Some(*a);
+                                j = k;
+                            }
+                        }
+                        let rhs = match rhs_var {
+                            Some(a) => Rhs::Cell(a),
+                            None => {
+                                let v = parse_term(&chars, &mut j, line, false, &consts);
+                                if (op == '/' || op == '%') && !(1..=255).contains(&v) {
+                                    lex_error(line, "le diviseur doit être compris entre 1 et 255");
+                                }
+                                Rhs::Num(v.rem_euclid(256) as u8)
+                            }
+                        };
+
+                        skip_spaces(&chars, &mut j);
+                        if !(j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] == '>') {
+                            lex_error(line, "'->' attendu : écrivez par exemple 'a + b -> total'");
+                        }
+                        j += 2;
+                        let dst = read_dest(&chars, &mut j, line, &consts);
+                        tokens.push(Token { tok: Tok::Calc(src, op, rhs, dst), line });
+                        i = j;
+                        continue;
+                    }
                 }
                 i = start;
                 let n = parse_term(&chars, &mut i, line, false, &consts);
@@ -639,6 +709,13 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
                 out.push(' ');
             }
             Tok::PrintCell(None) => out.push_str("~ "),
+            Tok::Calc(src, op, rhs, dst) => {
+                let (kind, val) = match rhs {
+                    Rhs::Cell(a) => ('c', *a),
+                    Rhs::Num(n) => ('n', *n as usize),
+                };
+                out.push_str(&format!("?{},{},{}{},{} ", src, op, kind, val, dst));
+            }
             Tok::Copy(src, dst) => {
                 out.push('&');
                 out.push_str(&src.to_string());
@@ -763,6 +840,28 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                     p.emit(OpKind::Goto, (n % TAPE_SIZE) as i32);
                 }
                 i = j;
+                continue;
+            }
+
+            '?' => {
+                // ?src,op,<c|n>valeur,dst  → un calcul
+                let end = bytes[i..].iter().position(|&b| b == b' ').map(|k| i + k).unwrap_or(bytes.len());
+                let body = std::str::from_utf8(&bytes[i + 1..end]).unwrap();
+                let f: Vec<&str> = body.split(',').collect();
+                let rhs = if f[2].starts_with('c') {
+                    Rhs::Cell(f[2][1..].parse().unwrap())
+                } else {
+                    Rhs::Num(f[2][1..].parse().unwrap())
+                };
+                p.calcs.push(Calc {
+                    src: f[0].parse().unwrap(),
+                    op: f[1].chars().next().unwrap(),
+                    rhs,
+                    dst: f[3].parse().unwrap(),
+                });
+                let index = (p.calcs.len() - 1) as i32;
+                p.emit(OpKind::Calc, index);
+                i = end;
                 continue;
             }
 
@@ -1011,7 +1110,32 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
                 writeln!(out, "    ptr = {};", op.arg)?;
             }
 
-                        OpKind::Copy => {
+                        OpKind::Calc => {
+                let c = p.calcs[op.arg as usize];
+                let rhs = match c.rhs {
+                    Rhs::Cell(a) => format!("tape[{}]", a),
+                    Rhs::Num(n) => format!("{}u8", n),
+                };
+                match c.op {
+                    '+' => writeln!(out, "    tape[{}] = tape[{}].wrapping_add({});", c.dst, c.src, rhs)?,
+                    '-' => writeln!(out, "    tape[{}] = tape[{}].wrapping_sub({});", c.dst, c.src, rhs)?,
+                    '*' => writeln!(out, "    tape[{}] = tape[{}].wrapping_mul({});", c.dst, c.src, rhs)?,
+                    _ => {
+                        // / et % : on refuse proprement la division par zéro à l'exécution
+                        if let Rhs::Cell(_) = c.rhs {
+                            writeln!(
+                                out,
+                                "    {{ let d = {}; if d == 0 {{ out.flush().unwrap(); eprintln!(\"Erreur d'exécution : division par zéro\"); std::process::exit(1); }} tape[{}] = tape[{}] {} d; }}",
+                                rhs, c.dst, c.src, c.op
+                            )?;
+                        } else {
+                            writeln!(out, "    tape[{}] = tape[{}] {} {};", c.dst, c.src, c.op, rhs)?;
+                        }
+                    }
+                }
+            }
+
+            OpKind::Copy => {
                 if op.arg != op.arg2 {
                     writeln!(out, "    tape[{}] = tape[{}];", op.arg2, op.arg)?;
                 }
