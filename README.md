@@ -1,98 +1,112 @@
-# bfc-rs : Brainfuck 2.0
+# Brainfuck 2.0 (bfc-rs)
 
-`bfc-rs` est un compilateur pour un **Brainfuck étendu**, écrit en Rust. Il lit un programme `.bf`, le traduit en code Rust optimisé, puis appelle `rustc` pour produire un exécutable natif.
+Un compilateur écrit en Rust qui transforme des programmes **Brainfuck étendus** (`.bf`) en code Rust, puis appelle `rustc` pour produire un exécutable rapide.
 
-Le langage garde le modèle du Brainfuck (une bande mémoire, un pointeur, des boucles) et y ajoute des raccourcis pour écrire plus vite : répétitions, valeurs, calculs, textes, constantes, variables.
+Le but : garder l'esprit du Brainfuck (une bande de cases, un pointeur, des instructions très courtes), mais pouvoir écrire des programmes bien plus vite, avec des variables, du texte, des calculs et des conditions.
 
-```
-programme.bf  →  lexeur  →  IR optimisé  →  code Rust  →  rustc  →  exécutable
-```
+Tout programme Brainfuck classique fonctionne tel quel.
 
 ---
 
-## Utilisation
+## Sommaire
 
-### Prérequis
+1. [Installation et utilisation](#installation-et-utilisation)
+2. [Le modèle mémoire](#le-modèle-mémoire)
+3. [Les instructions classiques](#les-instructions-classiques)
+4. [Commentaires](#commentaires)
+5. [Nombres, répétitions et affectations](#nombres-répétitions-et-affectations)
+6. [Afficher du texte et des nombres](#afficher-du-texte-et-des-nombres)
+7. [Constantes](#constantes)
+8. [Variables et pointeur](#variables-et-pointeur)
+9. [Copier une variable](#copier-une-variable)
+10. [Calculs sur variables](#calculs-sur-variables)
+11. [Conditions](#conditions)
+12. [Boucles](#boucles)
+13. [Mots réservés](#mots-réservés)
+14. [Exemples complets](#exemples-complets)
+15. [Optimisations](#optimisations)
+16. [Messages d'erreur](#messages-derreur)
+17. [Pièges à éviter](#pièges-à-éviter)
+18. [Organisation du projet](#organisation-du-projet)
+19. [Feuille de route](#feuille-de-route)
 
-[Rust](https://rustup.rs) (le compilateur appelle `rustc`).
+---
 
-### Construire le compilateur
+## Installation et utilisation
+
+Il faut **Rust** (`rustc` et `cargo`) installé.
 
 ```bash
-cargo build --release
-cp target/release/bfc .
+./build.sh                  # compile le projet, copie le compilateur en ./bfc, lance les tests
 ```
 
-### Compiler et lancer un programme
+Compiler et lancer un programme :
 
 ```bash
-./bfc examples/bonjour.bf -o bonjour
-./bonjour
+./bfc examples/bonjour.bf -o bin/bonjour
+./bin/bonjour
 ```
 
-### Options
+Options :
 
 | Option | Effet |
 |---|---|
-| `-o <nom>` | nom de l'exécutable (par défaut `a.out`) |
-| `--stats` | affiche les instructions brutes, les instructions après optimisation et le taux de réduction |
-| `--emit-rs` | génère seulement le code Rust (`programme.rs`), sans compiler |
-| `--keep-rs` | conserve le fichier `.rs` intermédiaire |
+| `-o nom` | nom de l'exécutable produit (par défaut `a.out`) |
+| `--keep-rs` | garde le fichier Rust généré à côté du `.bf` |
+| `--emit-rs` | génère seulement le fichier Rust, sans appeler `rustc` |
+| `--stats` | affiche combien d'instructions l'optimiseur a supprimées |
 | `--help` | affiche l'aide |
 
 ---
 
 ## Le modèle mémoire
 
-- Une **bande** de **30 000 cases**, toutes à 0 au départ.
-- Chaque case est un octet : une valeur de **0 à 255**. Elle repasse à 0 après 255 (et à 255 après 0).
-- Un **pointeur** indique la case courante. La bande est **circulaire** : après la dernière case, on revient à la première.
-
-```
-cases :   [ 5 ] [ 0 ] [ 7 ] [ 0 ] ...
-            0     1     2     3
-                        ↑
-                     pointeur
-```
+- Une bande de **30 000 cases**, numérotées à partir de 0.
+- Chaque case contient un nombre de **0 à 255**. Dépasser revient à 0 (`255 + 1 = 0`), et descendre sous 0 revient à 255.
+- Un **pointeur** désigne la case courante. Il est circulaire : après la dernière case, on revient à la première.
+- Au départ, toutes les cases valent 0 et le pointeur est sur la case 0.
 
 ---
 
-## Les 8 instructions du Brainfuck standard
+## Les instructions classiques
 
-| Symbole | Effet |
+| Instruction | Effet |
 |---|---|
-| `+` | ajoute 1 à la case courante |
-| `-` | retire 1 à la case courante |
-| `>` | déplace le pointeur d'une case vers la droite |
-| `<` | déplace le pointeur d'une case vers la gauche |
-| `.` | affiche la case courante (comme un caractère) |
-| `,` | lit un caractère au clavier et le met dans la case courante (0 en fin d'entrée) |
-| `[` | si la case vaut 0, saute après le `]` correspondant |
-| `]` | si la case n'est pas 0, revient après le `[` correspondant |
+| `+` / `-` | ajoute / retire 1 à la case courante |
+| `>` / `<` | déplace le pointeur à droite / à gauche |
+| `.` | affiche la case courante comme un caractère (code ASCII) |
+| `,` | lit un caractère au clavier et le met dans la case courante |
+| `[` ... `]` | boucle : répète tant que la case courante n'est pas 0 |
 
-Exemple : afficher `A` (8 × 8 + 1 = 65).
+Deux instructions ajoutées :
+
+| Instruction | Effet |
+|---|---|
+| `$` | affiche le texte qui commence à la case courante, jusqu'à la première case à 0 |
+| `@` | lit une ligne au clavier et l'écrit dans les cases à partir de la case courante, suivie d'un 0 |
 
 ```
-++++++++[>++++++++<-]>+.
+@$        // lit une ligne et la réaffiche
+,[.,]     // recopie l'entrée, caractère par caractère
 ```
 
 ---
 
-## Les extensions
-
-### Commentaires : `//`
+## Commentaires
 
 Tout ce qui suit `//` jusqu'à la fin de la ligne est ignoré.
 
 ```
-72=.        // affiche H
+65=.      // affiche A
 ```
 
-> Les caractères `"`, `'`, `(`, `#`, `=`, les chiffres et les mots ont un sens dans le code. **Écrivez vos remarques dans des `//`**, pas entre les instructions.
+Écrivez toujours vos commentaires avec `//`. Du texte libre est ignoré tant qu'il ne contient pas de mot réservé ni de nom de constante ou de variable.
 
-### Répétition : `n` devant une instruction
+---
 
-Un nombre collé devant une instruction la répète. Instructions répétables : `+ - < > . , $ @`.
+## Nombres, répétitions et affectations
+
+Un nombre placé **devant** une instruction la répète. Cela fonctionne avec `+ - < > . , $ @`.
 
 | Écriture | Équivaut à |
 |---|---|
@@ -100,265 +114,382 @@ Un nombre collé devant une instruction la répète. Instructions répétables :
 | `5>` | `>>>>>` |
 | `3.` | `...` |
 
-```
-65=3.       // affiche AAA
-```
+Un nombre suivi de `=` **met la case courante à cette valeur** :
 
-### Affecter une valeur : `n=`
-
-`n=` met la case courante à la valeur `n`, quelle que soit sa valeur précédente. `=` tout seul met la case à 0.
-
-```
-72=.        // affiche H
-=           // case remise à 0
-(0-1)=      // case à 255 (le résultat est ramené entre 0 et 255)
-```
-
-### Caractères : `'A'`
-
-Entre apostrophes, un caractère ASCII devient son code. On peut l'utiliser partout où un nombre est attendu.
-
-| Écriture | Valeur |
+| Écriture | Effet |
 |---|---|
-| `'A'` | 65 |
-| `'\n'` | 10 |
-| `'\''` | 39 |
+| `72=` | la case courante vaut 72 |
+| `=` | la case courante vaut 0 |
+| `(0-1)=` | la case courante vaut 255 (le résultat est pris modulo 256) |
+
+Un **caractère** entre apostrophes vaut son code ASCII : `'A'` vaut 65. Les échappements `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''` et `'\"'` sont acceptés.
 
 ```
-'A'=.       // affiche A
+'H'=. 'i'=. 10=.      // affiche Hi, puis un retour à la ligne
+65=.                  // A
+3+ .                  // D
 ```
 
 ### Calculs à la compilation
 
-Les calculs sont effectués par le compilateur. Le programme généré ne contient que le résultat.
+Partout où un nombre est attendu, on peut écrire un calcul. Il est fait **par le compilateur**, pas par le programme.
 
-| Opérateur | Sens | Où l'écrire |
+| Opération | Exemple | Résultat |
 |---|---|---|
-| `*` `/` `%` | multiplication, division entière, reste | collés aux nombres : `7*10` |
-| `+` `-` | addition, soustraction | **uniquement entre parenthèses** : `(7+3)` |
-| `( )` | regroupement | les espaces sont autorisés dedans |
+| multiplication | `7*10` | 70 |
+| division entière | `100/7` | 14 |
+| reste | `100%7` | 2 |
+| avec parenthèses | `(2+3)*4` | 20 |
+| avec un caractère | `('A'+1)` | 66 |
 
-```
-7*10=.              // 70 est la lettre F
-('A'+1)=.           // B
-(2*3)+              // répète le + six fois
-```
+`+` et `-` ne sont acceptés qu'**entre parenthèses** : `(2+3)`, pas `2+3`. Sinon `+` serait l'instruction « ajouter 1 ». Le symbole `//` n'est jamais une division : c'est un commentaire.
 
-Pourquoi des parenthèses pour `+` et `-` ? Parce que `7+` veut déjà dire « répéter le `+` sept fois ».
+---
 
-Notes :
-- `//` n'est jamais une division : c'est un commentaire. Écrivez `10/2`.
-- Il n'y a pas de moins unaire : pour un nombre négatif, écrivez `(0-5)`.
-- Les calculs utilisent des entiers de 64 bits signés. La division par zéro et les dépassements donnent une erreur.
+## Afficher du texte et des nombres
 
-### Afficher un nombre : `#`
-
-`#nombre.` écrit le nombre **en chiffres** (c'est le `.` qui déclenche l'affichage). Cela fonctionne aussi avec un calcul ou une constante.
-
-```
-#50.                // affiche 50
-#7*10.              // affiche 70
-#(2+3)*4.           // affiche 20
-#(0-5).             // affiche -5
-#123456789012345678901234567890.   // taille illimitée pour un nombre écrit tel quel
-```
-
-Sans le `.` final, rien n'est affiché.
-
-### Afficher un texte : `"..."`
-
-`"texte".` écrit le texte (le `.` final est obligatoire). Les accents fonctionnent.
-
-```
-"Bonjour le monde !\n".
-```
-
-| Séquence | Caractère |
+| Écriture | Effet |
 |---|---|
-| `\n` | retour à la ligne |
-| `\t` | tabulation |
-| `\r` | retour chariot |
-| `\0` | octet nul |
-| `\"` | guillemet |
-| `\'` | apostrophe |
-| `\\` | antislash |
+| `"Bonjour\n".` | affiche le texte. **Le point final est obligatoire** |
+| `#50.` | affiche le nombre 50 en chiffres |
+| `#7*10.` | affiche 70 (calcul fait à la compilation) |
+| `#taille.` | affiche la valeur d'une constante |
+| `#age.` | affiche la **valeur actuelle** d'une variable, lue à l'exécution |
+| `#.` | affiche la valeur de la case courante en chiffres |
 
-Un `//` dans un texte n'est pas un commentaire.
+Le point simple `.` continue d'afficher un caractère. Pour comparer :
 
-### Chaînes en mémoire : `$` et `@`
+```
+65=.        // affiche la lettre A
+65=#.       // met 65 dans la case, puis affiche les chiffres 65
+```
 
-| Instruction | Effet |
+Séquences d'échappement dans un texte : `\n` (retour à la ligne), `\t` (tabulation), `\r`, `\0`, `\\`, `\'` et `\"`.
+
+```
+"Bonjour !\n".
+#7*10. "\n".              // 70
+#(0-5). "\n".             // -5
+```
+
+Un nombre affiché vaut au plus 255 quand il vient d'une case (`#age.`, `#.`). Un nombre connu à la compilation (`#50.`, `#taille.`) peut être aussi grand que l'on veut.
+
+---
+
+## Constantes
+
+Une constante est une valeur **connue à la compilation**, qui n'occupe aucune case.
+
+```
+C:taille=40
+C:double=taille*2
+#taille. " ". #double. "\n".        // 40 80
+```
+
+- Se déclare avec `C:nom=valeur`. La valeur peut être un calcul, ou une autre constante.
+- S'utilise partout où un nombre est attendu : `taille+` ajoute 40, `taille=` met 40 dans la case.
+- Un nom ne peut être défini qu'une fois (constantes et variables partagent les mêmes noms).
+- Un nom commence par une lettre ou `_`, puis lettres, chiffres ou `_`.
+
+---
+
+## Variables et pointeur
+
+Une variable est une **case de la bande** à laquelle on donne un nom.
+
+```
+V:age=25
+V:note=12
+#age. " ". #note. "\n".            // 25 12
+P -> age 30=                       // age devient 30
+#age. "\n".                        // 30
+```
+
+- `V:nom=valeur` réserve automatiquement la prochaine case libre (0, 1, 2...) et y met la valeur. Le pointeur se retrouve **sur la dernière variable déclarée**.
+- `P -> nom` place le pointeur sur la variable. `P` se lit « pointeur ».
+- `P -> 17` place le pointeur directement sur la case 17. Les constantes et les calculs sont acceptés : `P -> taille`, `P -> (2+3)`.
+- Un nom de variable ne s'emploie pas comme un nombre : pour `age+`, écrivez `P -> age` puis `+`.
+
+Exemple avec des cases numérotées à la main :
+
+```
+P -> 5  72=                // case 5 = 'H'
+P -> 6  105=               // case 6 = 'i'
+P -> 7  =                  // case 7 = 0 (fin du texte)
+P -> 5  $                  // affiche Hi
+```
+
+---
+
+## Copier une variable
+
+```
+V:a=9
+V:b=0
+V:c=0
+a -> b -> c
+#a. #b. #c. "\n".          // 999
+```
+
+| Écriture | Effet |
 |---|---|
-| `$` | affiche les cases à partir de la case courante, jusqu'à la première case à 0 |
-| `@` | lit une ligne au clavier et la range à partir de la case courante, suivie d'un 0 (le pointeur ne bouge pas) |
+| `a -> b` | copie la valeur de `a` dans `b` (`a` ne change pas) |
+| `a -> b -> c` | copie en chaîne : `a` dans `b`, puis `b` dans `c` |
+
+La source et la destination doivent être des variables déclarées. Le pointeur ne bouge pas.
+
+---
+
+## Calculs sur variables
+
+Les calculs se font **à l'exécution** et s'écrivent `source opération opérande -> destination`.
 
 ```
-@$              // lit une ligne, puis la réaffiche
+V:a=7
+V:b=3
+V:t=0
+a + b -> t        // 10
+a - b -> t        // 4
+b - a -> t        // 252 (résultat modulo 256)
+a * b -> t        // 21
+a / b -> t        // 2
+a % b -> t        // 1
+a + 5 -> a        // a devient 12
 ```
 
-### Aller directement à une case : `P -> case`
+| Partie | Ce qui est accepté |
+|---|---|
+| source (à gauche) | toujours une **variable** |
+| opération | `+` `-` `*` `/` `%` |
+| opérande (à droite) | une variable, un nombre, une constante, un caractère `'A'`, ou un calcul entre parenthèses `(2*3)` |
+| destination (après `->`) | une **variable** déclarée (peut être la source elle-même) |
 
-`P -> 17` place le pointeur sur la case 17, sans compter les `>` ni les `<`. On peut aussi écrire un calcul, une constante ou une variable.
+- Le résultat est toujours pris **modulo 256**.
+- Diviser par un nombre connu qui vaut 0 donne une erreur de compilation. Diviser par une **variable** qui vaut 0 arrête le programme avec `Erreur d'exécution : division par zéro`.
+- Le pointeur ne bouge pas.
+- Il n'existe pas encore de forme `5 - a -> t` : commencez par une variable.
 
-```
-P -> 2 72=
-P -> 3 105=
-P -> 2 $            // affiche : Hi
-```
+---
 
-Les espaces autour de `->` sont facultatifs. Un numéro supérieur à 29 999 fait le tour de la bande.
-
-### Constantes : `C:nom=valeur`
-
-Une constante donne un **nom à une valeur connue à la compilation**. Elle ne peut pas être redéfinie.
-
-```
-C:taille=10*4
-C:lettre='A'
-C:double=taille*2        // une constante peut utiliser les précédentes
-
-#taille. 10=.            // affiche 40
-(lettre+2)=. 10=.        // affiche C
-```
-
-On utilise le nom partout où un nombre est attendu : `nom=`, `nom+`, `#nom.`, `P -> nom`, dans un calcul `(nom+1)`.
-
-La valeur peut être un nombre, un caractère `'A'` ou un calcul. Un mot qui n'est pas défini est un simple commentaire.
-
-### Variables : `V:nom=valeur`
-
-Une variable donne un **nom à une case mémoire**. Le compilateur choisit la case : la première variable prend la case 0, la suivante la case 1, et ainsi de suite.
+## Conditions
 
 ```
-V:a=72              // case 0
-V:b=105             // case 1
-V:c=10              // case 2
-V:fin=0             // case 3 : le zéro qui termine la chaîne
-
-P -> a $            // affiche : Hi + retour à la ligne
-P -> b 33=          // modifie la variable b
-P -> a $            // affiche : H! + retour à la ligne
+si a < b
+  "a est plus petit\n".
+sinon
+  "b est plus petit ou égal\n".
+fin
 ```
 
-- Une déclaration place le pointeur **sur la variable** qu'elle vient de créer.
-- Pour se placer sur une variable : `P -> nom`.
-- Une variable s'initialise toujours (`=valeur` est obligatoire).
-- On ne peut pas utiliser le nom d'une variable comme un nombre (`(a+1)` donne une erreur) : une variable est une case qui change pendant l'exécution.
-- Les variables occupent les cases 0, 1, 2… Si vous utilisez aussi des cases de travail avec `>` et `<`, prenez-les **après** la dernière variable (par exemple `P -> 100`).
+| Comparaison | Sens |
+|---|---|
+| `==` / `!=` | égal / différent |
+| `<` / `>` | plus petit / plus grand |
+| `<=` / `>=` | plus petit ou égal / plus grand ou égal |
 
-Les noms de constantes et de variables sont uniques. `C`, `P` et `V` sont réservés.
+- Après `si` : une **variable**, une comparaison, puis une variable, un nombre de 0 à 255, une constante ou un calcul entre parenthèses.
+- `sinon` est facultatif ; `fin` est obligatoire.
+- Les `si` peuvent s'imbriquer entre eux et avec les boucles `[ ]`, à condition de se fermer dans l'ordre.
+- Les symboles `<` et `>` ne sont des comparaisons qu'**après `si`**. Partout ailleurs ils déplacent le pointeur, même juste après une condition : `si a < b >> 65+ . fin` compare, puis déplace de deux cases.
+- La condition ne déplace pas le pointeur.
+
+Condition imbriquée :
+
+```
+si a < b
+  si a == 5 "cinq\n". sinon "autre\n". fin
+sinon
+  "grand\n".
+fin
+```
+
+---
+
+## Boucles
+
+`[ ... ]` répète tant que **la case sous le pointeur** n'est pas 0. Pour compter, on utilise une variable qui descend jusqu'à 0, et on garde le pointeur dessus.
+
+```
+V:n=5
+[ #n. " ". - ]             // le pointeur est sur n : affiche 5 4 3 2 1
+"\n".
+```
+
+Les calculs, les copies, les conditions et les affichages ne déplacent pas le pointeur. Il est donc toujours sur la bonne case quand la boucle teste.
+
+---
+
+## Mots réservés
+
+| Mot | Usage |
+|---|---|
+| `C` | déclarer une constante (`C:nom=valeur`) |
+| `V` | déclarer une variable (`V:nom=valeur`) |
+| `P` | placer le pointeur (`P -> ...`) |
+| `si`, `sinon`, `fin` | conditions |
+
+Ils ne peuvent pas servir de noms de constantes ou de variables.
 
 ---
 
 ## Exemples complets
 
-### Texte et nombres
+### Somme de 1 à 5
 
 ```
-"Résultat : ".#7*6.  10=.      // Résultat : 42
+V:i=5
+V:somme=0
+P -> i
+[ somme + i -> somme
+  i - 1 -> i ]
+#somme. "\n".              // 15
 ```
 
-### Boucle de multiplication
+### Factorielle de 5
 
 ```
-+++++++++[->+++++++<]>++.      // 9 × 7 + 2 = 65 : affiche A
+V:n=5
+V:r=1
+P -> n
+[ r * n -> r
+  n - 1 -> n ]
+#r. "\n".                  // 120
 ```
 
-### Deux lettres avec `P ->`
+La factorielle de 6 donnerait 720, qui dépasse 255 : le résultat serait pris modulo 256.
+
+### Fizz sur les multiples de 3
 
 ```
-P -> 2 72=
-P -> 3 105=
-P -> 2 $                       // Hi
+V:k=15
+V:i=0
+V:r=0
+P -> k
+[ i + 1 -> i
+  i % 3 -> r
+  si r == 0 "Fizz". sinon #i. fin
+  "\n".
+  k - 1 -> k ]
 ```
 
-### Écho d'une ligne
+Affiche `1`, `2`, `Fizz`, `4`, `5`, `Fizz`... un par ligne.
+
+### Lire un prénom
 
 ```
-@$
+"Quel est ton prenom ? ".
+@
+"Bonjour ". $ "\n".
 ```
 
-### Variables en chaîne
+### Comparer avec une constante
 
 ```
-C:base=65
-V:a=72
-V:b=105
-V:c=10
-V:fin=0
-V:d=(base+1)
+C:max=100
+V:x=70
+V:y=50
+V:s=0
+x + y -> s
+si s > max "grand\n". sinon "petit\n". fin       // grand
+```
 
-P -> a $                       // Hi
-P -> d .  10=.                 // B
+### Une multiplication en Brainfuck pur
+
+```
+++++++++[>++++++++<-]>+.    // 8*8+1 = 65 : affiche A
 ```
 
 ---
 
-## Optimisations automatiques
+## Optimisations
 
-Le compilateur applique ces optimisations sans changer le comportement du programme :
+Le compilateur réduit le programme avant de produire le Rust :
 
-| Optimisation | Exemple |
-|---|---|
-| fusion des `+`/`-` et des `<`/`>` | `+++--` devient « ajouter 1 » |
-| remise à zéro | `[-]` et `[+]` deviennent « case = 0 » |
-| recherche d'une case nulle | `[>]` et `[<]` |
-| boucles de multiplication et de copie | `[->+<]` ou `[->++<]` deviennent une seule opération |
+- **Fusion** : `+++++` devient un seul « ajouter 5 », `>>>` un seul déplacement.
+- **Remise à zéro** : `[-]` et `[+]` deviennent une affectation directe à 0.
+- **Recherche de zéro** : `[>]` et `[<]` deviennent une boucle de recherche.
+- **Multiplications et copies** : une boucle comme `[->+<]` ou `[->++<]` devient une opération unique, sans boucle.
+- **Copie et calculs de variables** : `a -> b` et `a + b -> t` donnent une seule ligne de Rust.
 
-Utilisez `--stats` pour voir le gain :
-
-```bash
-./bfc programme.bf --stats --emit-rs
-```
+Pour voir l'effet : `./bfc programme.bf --stats --emit-rs`.
 
 ---
 
 ## Messages d'erreur
 
-Les erreurs indiquent le numéro de ligne.
+Les erreurs indiquent la ligne du problème.
 
 | Message | Cause |
 |---|---|
-| `']' sans '['` / `'[' non fermé(s)` | crochets mal appariés |
-| `chaîne non fermée` | guillemet final manquant |
-| `caractère non fermé` / `caractère vide ''` | apostrophe mal fermée |
-| `séquence d'échappement inconnue` | un `\x` non géré dans un texte |
-| `division par zéro` / `modulo par zéro` | calcul invalide |
-| `parenthèse fermante ')' manquante` | parenthèse oubliée |
-| `répétition trop grande` | plus de 1 000 000 de répétitions |
-| `'x' est déjà défini (ligne N)` | nom de constante ou de variable réutilisé |
-| `constante inconnue : 'x'` | nom utilisé sans définition |
-| `'x' est une variable : utilisez 'P -> x'` | variable utilisée comme un nombre |
-| `'C' est un nom réservé` | nom interdit |
+| `']' sans '['` | un crochet fermant n'a pas de crochet ouvrant |
+| `N '[' non fermé(s) (le dernier à la ligne L)` | il manque des `]` |
+| `le 'si' de la ligne L n'est jamais fermé (il manque 'fin')` | un `si` sans `fin` |
+| `'fin' sans 'si'` / `'sinon' sans 'si'` | `fin` ou `sinon` sans `si` |
+| `deuxième 'sinon' pour le 'si' de la ligne L` | deux `sinon` pour un même `si` |
+| `'x' est déjà défini (ligne L)` | nom utilisé deux fois |
+| `'x' est un nom réservé` | nom interdit (`C`, `V`, `P`, `si`, `sinon`, `fin`) |
+| `constante inconnue : 'x'` | nom utilisé sans avoir été défini |
+| `'x' est une variable : utilisez 'P -> x' pour vous placer dessus` | variable utilisée comme un nombre |
+| `'x' est une variable : écrivez '#x.' pour afficher sa valeur` | `#x` sans le point final |
+| `variable inconnue : 'x' (déclarez-la avec V:x=0)` | destination d'une copie ou d'un calcul non déclarée |
+| `'x' est une constante : on ne peut écrire que dans une variable` | destination qui est une constante |
+| `'->' attendu : écrivez par exemple 'a + b -> total'` | calcul sans flèche |
+| `comparaison attendue après la variable : ==, !=, <, >, <= ou >=` | condition incomplète |
+| `division par zéro` | `/ 0` ou `% 0` connu à la compilation |
+| `le diviseur doit être compris entre 1 et 255` | diviseur hors limites |
+| `chaîne non fermée (il manque le guillemet final)` | guillemet oublié |
+| `caractère non fermé (il manque l'apostrophe finale)` | apostrophe oubliée |
+| `séquence d'échappement inconnue : \x` | un `\` suivi d'un caractère inconnu |
+| `répétition trop grande (N > 1000000)` | nombre de répétitions excessif |
 
 ---
 
-## Points d'attention
+## Pièges à éviter
 
-- **Les commentaires** : tout ce qui est écrit entre les instructions est interprété (chiffres, `"`, `'`, `(`, `=`, `#`, mots définis). Mettez vos remarques après `//`.
-- **Les espaces** : `7*10` ne doit pas contenir d'espaces hors parenthèses. Pour une répétition ou une affectation, le nombre doit être collé à l'instruction (`3.` et non `3 .`).
-- **Un texte ou un nombre sans `.`** derrière n'affiche rien.
-- **`$` s'arrête au premier 0** : placez un 0 après la dernière lettre (par exemple `V:fin=0`).
-- **Les valeurs** des cases restent entre 0 et 255, quel que soit le calcul.
-- **Compatibilité avec le Brainfuck standard** : un programme qui ne contient que les 8 instructions fonctionne. Mais les anciens commentaires écrits au milieu du code peuvent changer de sens avec les extensions ci-dessus.
-- Maximum : 1 024 boucles imbriquées.
+- **`10=.` écrase la case courante.** Pour un retour à la ligne sans toucher à la mémoire, écrivez `"\n".`
+- **Le point final d'un texte est obligatoire** : `"Bonjour"` sans `.` n'affiche rien.
+- **`#.` n'est plus un point simple** : `#.` affiche en chiffres la case courante, `.` affiche un caractère.
+- **Les variables sont des cases voisines.** `$` affiche jusqu'à la première case à 0 : si deux variables se suivent, elles seront lues comme un même texte. Placez une variable à 0 pour marquer la fin.
+- **Les déplacements `<` et `>` peuvent quitter une variable.** Revenez avec `P -> nom`.
+- **Une case ne dépasse pas 255.** Les résultats sont pris modulo 256.
+- **Les commentaires libres sont risqués** : un mot comme `si`, `fin` ou le nom d'une variable est interprété. Utilisez `//`.
 
 ---
 
 ## Organisation du projet
 
-| Chemin | Contenu |
-|---|---|
-| `src/main.rs` | le compilateur |
-| `examples/` | programmes d'exemple et cas d'erreur |
-| `build.sh` | compile, copie le compilateur et lance les tests |
-| `tests.sh` | compare le code généré par le compilateur actuel (`./bfc`) avec une version de référence (`./bfc_avant`) |
+```
+bfc-rs/
+├── Cargo.toml
+├── src/main.rs        le compilateur (lexer → vérification → IR → optimisation → Rust)
+├── examples/          programmes de test (.bf)
+├── bin/               exécutables compilés (ignorés par git)
+├── build.sh           compile le projet et lance les tests
+├── tests.sh           compare le Rust généré par ./bfc et par ./bfc_avant
+└── README.md
+```
 
-Le compilateur suit ces étapes dans `src/main.rs` :
+Les étapes du compilateur :
 
-1. `lex` : découpe le programme en éléments (avec numéros de ligne), gère commentaires, nombres, calculs, textes, constantes, variables.
-2. `check_brackets` : vérifie les crochets.
-3. `lower` puis `compile_to_ir` : produit l'IR (une liste d'instructions simples).
-4. `optimize_loops` : transforme les boucles de multiplication.
-5. `gen_rust` : écrit le code Rust.
-6. `rustc` : produit l'exécutable.
+1. **lex** : découpe le texte en jetons (nombres, noms, textes, instructions) avec leur numéro de ligne.
+2. **check_brackets** : vérifie les `[ ]` et les `si / sinon / fin`.
+3. **lower** : transforme les jetons en un texte interne simplifié.
+4. **compile_to_ir** : produit une liste d'opérations (l'IR) en fusionnant ce qui peut l'être.
+5. **optimize_loops** : remplace les boucles simples par des opérations directes.
+6. **gen_rust** : écrit le programme Rust, puis `rustc -O` produit l'exécutable.
+
+**Test de non-régression** : avant chaque modification, `cp bfc bfc_avant`. Ensuite `./build.sh` compare le Rust produit par les deux versions sur tous les exemples : `OK` si identique, `DIFF` sinon.
+
+---
+
+## Feuille de route
+
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions.
+
+À venir :
+
+- boucle `tantque a < b` sur le modèle de `si`
+- mots réutilisables, à la Forth (`: nom ... ;`)
+- nombres plus grands que 8 bits, tableaux, accès mémoire par adresse
+- opérations sur les bits
+- génération de code sans bibliothèque standard, pour viser un petit système d'exploitation
