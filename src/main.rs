@@ -27,6 +27,23 @@ impl VarRef {
     }
 }
 
+/// Une adresse mémoire : le contenu d'une variable (calculé à l'exécution), ou un nombre fixe
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Addr {
+    Var(VarRef),
+    Const(u32),
+}
+
+/// Un accès à la mémoire par adresse
+/// kind : 'L' lecture  [adr] -> x    'S' écriture  x -> [adr]    'N' écriture d'un nombre  5 -> [adr]
+#[derive(Clone, Copy, Debug)]
+struct MemOp {
+    kind: char,
+    addr: Addr,
+    var: VarRef, // la variable lue ou écrite (inutilisée pour 'N')
+    value: u32,  // le nombre écrit (pour 'N')
+}
+
 enum Name {
     Const(i64),   // constante : une valeur connue à la compilation
     Var(VarRef),  // variable : sa case et sa largeur
@@ -70,6 +87,9 @@ enum Tok {
     PrintCell(Option<VarRef>), // #age. (Some(variable)) ou #. (None = case courante)
     Copy(VarRef, VarRef),  // age -> copie  (source, destination)
     Assign(u32, VarRef),   // 1000 -> total  (valeur, destination)
+    Load(Addr, VarRef),    // [adr] -> x     (adresse, variable qui reçoit)
+    Store(VarRef, Addr),   // x -> [adr]     (variable, adresse)
+    StoreNum(u32, Addr),   // 65 -> [adr]    (valeur, adresse)
     Calc(VarRef, char, Rhs, VarRef), // a + b -> total  (source, opération, opérande, destination)
     If(VarRef, char, Rhs), // si a < b   (variable, comparaison, opérande)
     While(VarRef, char, Rhs), // tantque a < b   (variable, comparaison, opérande)
@@ -108,6 +128,7 @@ enum OpKind {
     Copy,
     Calc,
     SetVar,
+    Mem,
     If,
     While,
     Else,
@@ -130,11 +151,12 @@ struct Program {
     numbers: Vec<String>,
     calcs: Vec<Calc>,
     conds: Vec<Cond>,
+    mems: Vec<MemOp>,
 }
 
 impl Program {
     fn new() -> Self {
-        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new() }
+        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new(), mems: Vec::new() }
     }
 
     fn emit(&mut self, kind: OpKind, arg: i32) {
@@ -455,21 +477,108 @@ fn read_dest(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Var
     }
 }
 
+/// Lit [adr] à partir de j (qui pointe sur le '['). Renvoie l'adresse et place j après le ']'.
+/// Renvoie None si ce n'est pas un accès mémoire (ce sera alors une boucle ordinaire).
+fn read_bracket_addr(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Option<Addr> {
+    let mut k = *j + 1;
+    skip_spaces(chars, &mut k);
+    if k >= chars.len() {
+        return None;
+    }
+    let addr;
+    if chars[k].is_alphabetic() || chars[k] == '_' {
+        let start = k;
+        while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+            k += 1;
+        }
+        let name: String = chars[start..k].iter().collect();
+        match consts.get(&name) {
+            Some((Name::Var(v), _)) => addr = Addr::Var(*v),
+            Some((Name::Const(c), _)) => addr = Addr::Const(c.rem_euclid(TAPE_SIZE as i64) as u32),
+            _ => {
+                // [zz] -> ... avec zz inconnu : c'est sûrement une faute de frappe
+                let mut m = k;
+                skip_spaces(chars, &mut m);
+                if m < chars.len() && chars[m] == ']' && arrow_ahead(chars, m + 1).is_some() {
+                    lex_error(line, &format!("variable inconnue : '{}'", name));
+                }
+                return None;
+            }
+        }
+    } else if chars[k].is_ascii_digit() {
+        let v = parse_term(chars, &mut k, line, false, consts);
+        addr = Addr::Const(v.rem_euclid(TAPE_SIZE as i64) as u32);
+    } else {
+        return None;
+    }
+    skip_spaces(chars, &mut k);
+    if k < chars.len() && chars[k] == ']' {
+        *j = k + 1;
+        Some(addr)
+    } else {
+        None
+    }
+}
+
+/// Destination d'une flèche : une variable, ou la mémoire à une adresse [adr]
+enum Dest {
+    Var(VarRef),
+    Mem(Addr),
+}
+
+fn read_dest_or_mem(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Dest {
+    skip_spaces(chars, j);
+    if *j < chars.len() && chars[*j] == '[' {
+        match read_bracket_addr(chars, j, line, consts) {
+            Some(a) => Dest::Mem(a),
+            None => lex_error(line, "adresse attendue entre crochets, par exemple [adr]"),
+        }
+    } else {
+        Dest::Var(read_dest(chars, j, line, consts))
+    }
+}
+
+/// valeur -> variable   ou   valeur -> [adr]   (k pointe sur la flèche). Renvoie la nouvelle position.
+fn assign_value(tokens: &mut Vec<Token>, chars: &[char], k: usize, line: usize, consts: &Consts, value: u32) -> usize {
+    let mut j = k + 2;
+    match read_dest_or_mem(chars, &mut j, line, consts) {
+        Dest::Var(dst) => {
+            tokens.push(Token { tok: Tok::Assign(value, dst), line });
+            if let Some(k2) = arrow_ahead(chars, j) {
+                j = k2;
+                read_arrows(tokens, chars, &mut j, line, consts, dst);
+            }
+        }
+        Dest::Mem(addr) => tokens.push(Token { tok: Tok::StoreNum(value, addr), line }),
+    }
+    j
+}
+
 /// Lit une suite de flèches à partir de j (qui pointe sur le premier "->") :
 /// a -> b -> c  copie a dans b, puis b dans c.
 fn read_arrows(tokens: &mut Vec<Token>, chars: &[char], j: &mut usize, line: usize, consts: &Consts, mut src: VarRef) {
     loop {
         *j += 2; // on passe "->"
-        let dst = read_dest(chars, j, line, consts);
-        tokens.push(Token { tok: Tok::Copy(src, dst), line });
-        src = dst;
-        // une autre flèche juste après ?
-        let mut k = *j;
-        skip_spaces(chars, &mut k);
-        if k + 1 < chars.len() && chars[k] == '-' && chars[k + 1] == '>' {
-            *j = k;
-        } else {
-            break;
+        match read_dest_or_mem(chars, j, line, consts) {
+            Dest::Var(dst) => {
+                tokens.push(Token { tok: Tok::Copy(src, dst), line });
+                src = dst;
+                // une autre flèche juste après ?
+                let mut k = *j;
+                skip_spaces(chars, &mut k);
+                if k + 1 < chars.len() && chars[k] == '-' && chars[k + 1] == '>' {
+                    *j = k;
+                } else {
+                    break;
+                }
+            }
+            Dest::Mem(addr) => {
+                tokens.push(Token { tok: Tok::Store(src, addr), line });
+                if arrow_ahead(chars, *j).is_some() {
+                    lex_error(line, "une écriture en mémoire termine la chaîne de flèches");
+                }
+                break;
+            }
         }
     }
 }
@@ -535,14 +644,7 @@ fn lex(src: &str) -> Vec<Token> {
             let n = parse_term(&chars, &mut i, line, false, &consts);
             // 1000 -> total : donne une valeur à une variable (puis 5 -> a -> b recopie en chaîne)
             if let Some(k) = arrow_ahead(&chars, i) {
-                let mut j = k + 2;
-                let dst = read_dest(&chars, &mut j, line, &consts);
-                tokens.push(Token { tok: Tok::Assign(n.rem_euclid(1i64 << 32) as u32, dst), line });
-                if let Some(k2) = arrow_ahead(&chars, j) {
-                    j = k2;
-                    read_arrows(&mut tokens, &chars, &mut j, line, &consts, dst);
-                }
-                i = j;
+                i = assign_value(&mut tokens, &chars, k, line, &consts, n.rem_euclid(1i64 << 32) as u32);
                 continue;
             }
             finish_number(&mut tokens, &chars, &mut i, n, line);
@@ -854,14 +956,7 @@ fn lex(src: &str) -> Vec<Token> {
                         }
                         Some((Name::Const(v), _)) => {
                             let value = v.rem_euclid(1i64 << 32) as u32;
-                            let mut j = k + 2;
-                            let dst = read_dest(&chars, &mut j, line, &consts);
-                            tokens.push(Token { tok: Tok::Assign(value, dst), line });
-                            if let Some(k2) = arrow_ahead(&chars, j) {
-                                j = k2;
-                                read_arrows(&mut tokens, &chars, &mut j, line, &consts, dst);
-                            }
-                            i = j;
+                            i = assign_value(&mut tokens, &chars, k, line, &consts, value);
                         }
                         _ => {}
                     }
@@ -909,6 +1004,28 @@ fn lex(src: &str) -> Vec<Token> {
             }
             // sinon : mot inconnu, c'est un commentaire
             continue;
+        }
+
+        // [adr] -> x : lit la case dont le numéro est dans adr (sinon, c'est une boucle ordinaire)
+        if c == '[' {
+            let mut j = i;
+            if let Some(addr) = read_bracket_addr(&chars, &mut j, line, &consts) {
+                if let Some(k) = arrow_ahead(&chars, j) {
+                    let mut j2 = k + 2;
+                    skip_spaces(&chars, &mut j2);
+                    if j2 < chars.len() && chars[j2] == '[' {
+                        lex_error(line, "copier de mémoire à mémoire n'est pas possible directement : passez par une variable ([a] -> x -> [b])");
+                    }
+                    let dst = read_dest(&chars, &mut j2, line, &consts);
+                    tokens.push(Token { tok: Tok::Load(addr, dst), line });
+                    if let Some(k2) = arrow_ahead(&chars, j2) {
+                        j2 = k2;
+                        read_arrows(&mut tokens, &chars, &mut j2, line, &consts, dst);
+                    }
+                    i = j2;
+                    continue;
+                }
+            }
         }
 
         // Instruction Brainfuck simple
@@ -1019,6 +1136,22 @@ fn check_brackets(tokens: &[Token]) {
     }
 }
 
+/// Écriture d'une adresse dans le texte interne : v12x2 (variable) ou k100 (nombre fixe)
+fn enc_addr(a: &Addr) -> String {
+    match a {
+        Addr::Var(v) => format!("v{}", v.enc()),
+        Addr::Const(c) => format!("k{}", c),
+    }
+}
+
+fn dec_addr(s: &str) -> Addr {
+    if let Some(rest) = s.strip_prefix('v') {
+        Addr::Var(VarRef::dec(rest))
+    } else {
+        Addr::Const(s[1..].parse().unwrap())
+    }
+}
+
 fn lower(tokens: &[Token]) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut texts: Vec<String> = Vec::new();
@@ -1097,6 +1230,15 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
             Tok::End => out.push_str("; "),
             Tok::Copy(src, dst) => {
                 out.push_str(&format!("&{}:{} ", src.enc(), dst.enc()));
+            }
+            Tok::Load(addr, dst) => {
+                out.push_str(&format!("{{{}:{} ", enc_addr(addr), dst.enc()));
+            }
+            Tok::Store(src, addr) => {
+                out.push_str(&format!("}}{}:{} ", src.enc(), enc_addr(addr)));
+            }
+            Tok::StoreNum(value, addr) => {
+                out.push_str(&format!("`{}:{} ", value, enc_addr(addr)));
             }
             Tok::Assign(value, dst) => {
                 out.push_str(&format!("={}:{} ", value, dst.enc()));
@@ -1300,6 +1442,24 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                     arg2: dst.addr as i32,
                     arg3: src.w as i32 * 16 + dst.w as i32, // largeurs : source * 16 + destination
                 });
+                i = end;
+                continue;
+            }
+
+            '{' | '}' | '`' => {
+                // {adr:var  lecture    }var:adr  écriture    `valeur:adr  écriture d'un nombre
+                let end = bytes[i..].iter().position(|&b| b == b' ').map(|k| i + k).unwrap_or(bytes.len());
+                let body = std::str::from_utf8(&bytes[i + 1..end]).unwrap();
+                let f: Vec<&str> = body.split(':').collect();
+                let dummy = VarRef { addr: 0, w: 1 };
+                let m = match c {
+                    '{' => MemOp { kind: 'L', addr: dec_addr(f[0]), var: VarRef::dec(f[1]), value: 0 },
+                    '}' => MemOp { kind: 'S', addr: dec_addr(f[1]), var: VarRef::dec(f[0]), value: 0 },
+                    _ => MemOp { kind: 'N', addr: dec_addr(f[1]), var: dummy, value: f[0].parse().unwrap() },
+                };
+                p.mems.push(m);
+                let index = (p.mems.len() - 1) as i32;
+                p.emit(OpKind::Mem, index);
                 i = end;
                 continue;
             }
@@ -1667,6 +1827,46 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
                     let src = VarRef { addr: op.arg as usize, w: sw };
                     let dst = VarRef { addr: op.arg2 as usize, w: dw };
                     writeln!(out, "    {}", wr(dst, &rd(src)))?;
+                }
+            }
+
+            OpKind::Mem => {
+                let m = p.mems[op.arg as usize];
+                // l'adresse : le contenu d'une variable (ramené dans la bande) ou un nombre fixe
+                let addr = match m.addr {
+                    Addr::Var(v) => format!("({} as usize) % {}", rd(v), TAPE_SIZE),
+                    Addr::Const(c) => format!("{}usize", c),
+                };
+                // la case n° k après l'adresse a (la bande est circulaire)
+                let cell = |k: u8| -> String {
+                    if k == 0 {
+                        "a".to_string()
+                    } else {
+                        format!("(a + {}) % {}", k, TAPE_SIZE)
+                    }
+                };
+                match m.kind {
+                    'L' => {
+                        if m.var.w == 1 {
+                            writeln!(out, "    {{ let a = {}; tape[{}] = tape[a]; }}", addr, m.var.addr)?;
+                        } else {
+                            let parts: Vec<String> =
+                                (0..m.var.w).map(|k| format!("(tape[{}] as u32) << {}", cell(k), 8 * k as u32)).collect();
+                            writeln!(out, "    {{ let a = {}; {} }}", addr, wr(m.var, &parts.join(" | ")))?;
+                        }
+                    }
+                    'S' => {
+                        if m.var.w == 1 {
+                            writeln!(out, "    {{ let a = {}; tape[a] = tape[{}]; }}", addr, m.var.addr)?;
+                        } else {
+                            let stores: Vec<String> =
+                                (0..m.var.w).map(|k| format!("tape[{}] = (v >> {}) as u8;", cell(k), 8 * k as u32)).collect();
+                            writeln!(out, "    {{ let a = {}; let v = {}; {} }}", addr, rd(m.var), stores.join(" "))?;
+                        }
+                    }
+                    _ => {
+                        writeln!(out, "    {{ let a = {}; tape[a] = {}u8; }}", addr, m.value % 256)?;
+                    }
                 }
             }
 

@@ -19,18 +19,19 @@ Tout programme Brainfuck classique fonctionne tel quel.
 7. [Constantes](#constantes)
 8. [Variables et pointeur](#variables-et-pointeur)
 9. [Grands nombres](#grands-nombres)
-10. [Copier une variable](#copier-une-variable)
-11. [Calculs sur variables](#calculs-sur-variables)
-12. [Conditions](#conditions)
-13. [Boucles](#boucles)
-14. [Fonctions](#fonctions)
-15. [Mots réservés](#mots-réservés)
-16. [Exemples complets](#exemples-complets)
-17. [Optimisations](#optimisations)
-18. [Messages d'erreur](#messages-derreur)
-19. [Pièges à éviter](#pièges-à-éviter)
-20. [Organisation du projet](#organisation-du-projet)
-21. [Feuille de route](#feuille-de-route)
+10. [Accès mémoire par adresse](#accès-mémoire-par-adresse)
+11. [Copier une variable](#copier-une-variable)
+12. [Calculs sur variables](#calculs-sur-variables)
+13. [Conditions](#conditions)
+14. [Boucles](#boucles)
+15. [Fonctions](#fonctions)
+16. [Mots réservés](#mots-réservés)
+17. [Exemples complets](#exemples-complets)
+18. [Optimisations](#optimisations)
+19. [Messages d'erreur](#messages-derreur)
+20. [Pièges à éviter](#pièges-à-éviter)
+21. [Organisation du projet](#organisation-du-projet)
+22. [Feuille de route](#feuille-de-route)
 
 ---
 
@@ -285,6 +286,92 @@ tantque n <= 12
   n + 1 -> n
 fin
 #f. "\n".                // 12! = 479001600
+```
+
+---
+
+## Accès mémoire par adresse
+
+Jusqu'ici, on se place sur une case avec `P -> 17` ou avec `>` et `<` : l'endroit est écrit dans le programme. L'accès par adresse permet de choisir la case **pendant l'exécution**, selon la valeur d'une variable. C'est ce qui permet les tableaux, les chaînes et les piles.
+
+```
+V16: a = 100
+V: x = 0
+65 -> x
+x -> [a]              // écrit 65 dans la case dont le numéro est dans a (la case 100)
+a + 1 -> a            // a vaut 101
+[a] -> x              // lit la case 101 et la met dans x
+```
+
+| Écriture | Effet |
+|---|---|
+| `[adr] -> x` | **lit** la mémoire à l'adresse contenue dans `adr` et la met dans `x` |
+| `x -> [adr]` | **écrit** `x` en mémoire à l'adresse contenue dans `adr` |
+| `65 -> [adr]` | écrit un nombre (une seule case, modulo 256) |
+| `[200] -> x`, `[base] -> x`, `70 -> [200]` | adresse fixe : un nombre ou une constante |
+| `[a] -> x -> [b]` | copie de mémoire à mémoire, en passant par une variable |
+
+Règles :
+
+- **L'adresse est la valeur de la variable** entre crochets, quelle que soit sa largeur (`V:`, `V16:` ou `V32:`). Les crochets doivent contenir un seul nom ou un seul nombre : pour une adresse calculée, calculez-la d'abord dans une variable (`a + 3 -> b`, puis `[b]`).
+- **Le nombre de cases lues ou écrites dépend de la variable** : `V:` une case, `V16:` deux cases (`adresse` et `adresse + 1`), `V32:` quatre cases. Poids faible d'abord.
+- **La bande est circulaire** : l'adresse est prise modulo 30 000, donc `[30005]` désigne la case 5.
+- **Le pointeur ne bouge pas.**
+- `[a] -> [b]` n'existe pas : passez par une variable.
+- Il n'y a **aucune protection** : écrire à l'adresse d'une variable modifie cette variable. Les variables occupent les premières cases de la bande, dans l'ordre de déclaration : rangez vos tableaux plus loin, par exemple à partir de la case 100.
+- Les crochets ne sont un accès mémoire que s'ils contiennent **un seul nom ou nombre** et sont suivis de `->` (ou, après `->`, d'une adresse). Une boucle comme `[ n - 1 -> n ]` reste une boucle.
+
+### Un tableau
+
+```
+V16: a = 100
+V: x = 0
+V: i = 0
+V16: s = 0
+// remplit les cases 100 à 104 avec 10 20 30 40 50
+tantque i < 5
+  i * 10 -> x
+  x + 10 -> x
+  x -> [a]
+  a + 1 -> a
+  i + 1 -> i
+fin
+// relit le tableau et en fait la somme
+100 -> a
+0 -> i
+tantque i < 5
+  [a] -> x
+  s + x -> s
+  #x. " ".
+  a + 1 -> a
+  i + 1 -> i
+fin
+"\n". #s. "\n".          // 10 20 30 40 50 puis 150
+```
+
+### Un texte rangé en mémoire
+
+```
+V16: a = 50
+72 -> [a]    a + 1 -> a        // H
+105 -> [a]   a + 1 -> a        // i
+0 -> [a]                       // fin du texte
+P -> 50 $ "\n".               // affiche Hi
+```
+
+### Une pile avec des fonctions
+
+```
+V16: a = 100
+V: x = 0
+F: pousse x -> [a]  a + 1 -> a :F          // empile x
+F: relit a - 1 -> a  [a] -> x :F           // dépile dans x
+5 -> x  pousse
+6 -> x  pousse
+7 -> x  pousse
+relit #x. " ".
+relit #x. " ".
+relit #x. "\n".                            // 7 6 5
 ```
 
 ---
@@ -639,6 +726,10 @@ Les erreurs indiquent la ligne du problème.
 | `le diviseur doit être compris entre 1 et 4294967295` | diviseur hors limites |
 | `la valeur comparée doit être comprise entre 0 et 4294967295` | nombre trop grand dans une condition |
 | `'V64:' n'existe pas : les largeurs possibles sont V8:, V16: et V32:` | largeur inconnue |
+| `adresse attendue entre crochets, par exemple [adr]` | `x -> [` incomplet ou `x -> [zz + 1]` |
+| `copier de mémoire à mémoire n'est pas possible directement` | `[a] -> [b]` : passez par une variable |
+| `une écriture en mémoire termine la chaîne de flèches` | une flèche après `x -> [adr]` |
+| `variable inconnue : 'zz'` | `[zz] -> x` avec `zz` non déclarée |
 | `un calcul s'écrit avec une seule flèche : 'a + b -> total'` | `a + b -> c -> d` (utilisez ensuite `c -> d` sur une autre ligne) |
 | `chaîne non fermée (il manque le guillemet final)` | guillemet oublié |
 | `caractère non fermé (il manque l'apostrophe finale)` | apostrophe oubliée |
@@ -655,6 +746,7 @@ Les erreurs indiquent la ligne du problème.
 - **Les variables sont des cases voisines.** `$` affiche jusqu'à la première case à 0 : si deux variables se suivent, elles seront lues comme un même texte. Placez une variable à 0 pour marquer la fin.
 - **Les déplacements `<` et `>` peuvent quitter une variable.** Revenez avec `P -> nom`.
 - **Une case ne dépasse pas 255, une variable `V16:` ne dépasse pas 65 535**, etc. Les résultats sont coupés à la largeur de la destination, sans erreur : `V: x = 200` puis `x + 100 -> x` donne 44.
+- **L'accès par adresse n'est pas protégé** : `x -> [0]` écrase la première variable. Rangez les tableaux loin des variables.
 - **Une variable de plusieurs cases en occupe plusieurs.** `V16: a = 258` utilise deux cases consécutives : ne placez pas le pointeur dessus pour y écrire un seul octet par hasard.
 - **Les commentaires libres sont risqués** : un mot comme `si`, `fin`, `tantque`, le nom d'une variable ou celui d'une fonction est interprété. Utilisez `//`.
 - **Une faute de frappe dans un nom de fonction n'est pas signalée** : un mot inconnu est traité comme un commentaire, donc `carré` (avec accent) au lieu de `carre` ne fait simplement rien.
@@ -690,12 +782,11 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits.
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux).
 
 À venir :
 
 - constantes et variables de texte (`C: chien = caniche`)
-- une pile pour passer des valeurs aux fonctions, et la récursion
-- tableaux, accès mémoire par adresse (les adresses tiennent maintenant dans une variable `V16:`)
+- une pile intégrée pour passer des valeurs aux fonctions, et la récursion
 - opérations sur les bits
 - génération de code sans bibliothèque standard, pour viser un petit système d'exploitation
