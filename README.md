@@ -24,14 +24,15 @@ Tout programme Brainfuck classique fonctionne tel quel.
 12. [Calculs sur variables](#calculs-sur-variables)
 13. [Conditions](#conditions)
 14. [Boucles](#boucles)
-15. [Fonctions](#fonctions)
-16. [Mots réservés](#mots-réservés)
-17. [Exemples complets](#exemples-complets)
-18. [Optimisations](#optimisations)
-19. [Messages d'erreur](#messages-derreur)
-20. [Pièges à éviter](#pièges-à-éviter)
-21. [Organisation du projet](#organisation-du-projet)
-22. [Feuille de route](#feuille-de-route)
+15. [La pile](#la-pile)
+16. [Fonctions](#fonctions)
+17. [Mots réservés](#mots-réservés)
+18. [Exemples complets](#exemples-complets)
+19. [Optimisations](#optimisations)
+20. [Messages d'erreur](#messages-derreur)
+21. [Pièges à éviter](#pièges-à-éviter)
+22. [Organisation du projet](#organisation-du-projet)
+23. [Feuille de route](#feuille-de-route)
 
 ---
 
@@ -518,6 +519,76 @@ Les calculs, les copies, les conditions et les affichages ne déplacent pas le p
 
 ---
 
+## La pile
+
+La pile est une réserve de valeurs où l'on **empile** et **dépile** : la dernière valeur posée est la première reprise. Elle est séparée de la bande, donc elle n'écrase jamais vos variables. Le mot `pile` est réservé.
+
+| Écriture | Effet |
+|---|---|
+| `x -> pile` | empile la valeur de `x` |
+| `5 -> pile` | empile un nombre (ou une constante) |
+| `pile -> x` | dépile dans `x` (tronqué à la largeur de `x`) |
+| `pile -> x -> y` | dépile dans `x`, puis copie dans `y` |
+
+```
+V: x = 0
+5 -> pile
+6 -> pile
+pile -> x   #x. " ".     // 6
+pile -> x   #x. "\n".    // 5
+```
+
+- La pile peut contenir un million de valeurs (une valeur par case de pile, jusqu'à 32 bits).
+- Dépiler une pile vide arrête le programme avec `Erreur d'exécution : pile vide`.
+- `a + b -> pile` n'existe pas : calculez dans une variable, puis `variable -> pile`.
+
+### Récursion
+
+Les variables sont partagées entre les fonctions. Pour qu'une fonction puisse s'appeler elle-même, elle **sauvegarde sur la pile** ce dont elle a besoin avant l'appel, et le reprend après.
+
+```
+V32: n = 0
+V32: r = 1
+F: fact
+  si n > 1
+    n -> pile          // je garde mon n
+    n - 1 -> n
+    fact               // appel récursif
+    pile -> n          // je retrouve mon n
+    r * n -> r
+  fin
+:F
+5 -> n   1 -> r   fact   #r. "\n".     // 120
+```
+
+Fibonacci, qui s'appelle deux fois :
+
+```
+V32: n = 0
+V32: r = 0
+V32: t = 0
+F: fib
+  si n < 2
+    n -> r
+  sinon
+    n -> pile
+    n - 1 -> n
+    fib
+    r -> pile
+    pile -> t
+    pile -> n
+    t -> pile
+    n - 2 -> n
+    fib
+    pile -> t
+    r + t -> r
+  fin
+:F
+10 -> n   fib   #r. "\n".              // 55
+```
+
+---
+
 ## Fonctions
 
 Une fonction regroupe des instructions sous un nom, pour les réutiliser. Elle s'ouvre avec `F:` et se ferme avec `:F`. On l'appelle en écrivant son nom.
@@ -555,7 +626,7 @@ Règles :
   ```
 
 - **Les variables et constantes se déclarent avant la fonction**, jamais dedans (`V:` et `C:` y sont refusés).
-- **Pas de récursion** : une fonction ne peut pas s'appeler elle-même (pour l'instant).
+- **La récursion est possible** : une fonction peut s'appeler elle-même, à condition de sauvegarder ses variables sur la [pile](#la-pile) (les variables sont partagées). Il faut une condition d'arrêt, sinon le programme plante.
 - **On ne peut pas définir une fonction dans une autre fonction, ni à l'intérieur d'une boucle ou d'une condition.**
 - Le corps d'une fonction peut contenir tout le langage : calculs, `si`, `tantque`, `[ ]`, affichages, lecture au clavier (`,` et `@`).
 - **Le pointeur n'est pas protégé** : si une fonction déplace le pointeur, il reste déplacé après l'appel. À vous de le replacer avec `P -> nom` si besoin.
@@ -603,6 +674,7 @@ somme_jusqua_n
 | `P` | placer le pointeur (`P -> ...`) |
 | `F` | définir une fonction (`F: nom ... :F`) |
 | `si`, `sinon`, `tantque`, `fin` | conditions et boucles |
+| `pile` | la pile (`x -> pile`, `pile -> x`) |
 
 Ils ne peuvent pas servir de noms de constantes ou de variables.
 
@@ -710,7 +782,9 @@ Les erreurs indiquent la ligne du problème.
 | `une fonction ne peut pas en contenir une autre` | `F:` à l'intérieur d'une fonction |
 | `une fonction se définit en dehors de toute boucle ou condition` | `F:` à l'intérieur d'un `[ ]`, d'un `si` ou d'un `tantque` |
 | `'V:' n'est pas permis dans la fonction 'x'` | `V:` ou `C:` dans une fonction |
-| `la fonction 'x' s'appelle elle-même` | récursion |
+| `'pile' n'est pas permis ici` | `a + b -> pile` : calculez d'abord dans une variable |
+| `'pile' termine la chaîne de flèches` | une flèche après `-> pile` |
+| `Erreur d'exécution : pile vide` / `pile pleine` | dépiler sans rien dedans / plus d'un million de valeurs |
 | `':F' alors que le 'si' de la ligne L n'est pas fermé` | un bloc ouvert dans la fonction n'est pas fermé |
 | `'x' est une fonction : elle s'appelle par son nom, elle n'a pas de valeur` | fonction utilisée comme un nombre |
 | `'x' est déjà défini (ligne L)` | nom utilisé deux fois |
@@ -782,11 +856,10 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux).
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion.
 
 À venir :
 
 - constantes et variables de texte (`C: chien = caniche`)
-- une pile intégrée pour passer des valeurs aux fonctions, et la récursion
 - opérations sur les bits
 - génération de code sans bibliothèque standard, pour viser un petit système d'exploitation

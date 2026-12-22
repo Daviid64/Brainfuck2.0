@@ -87,6 +87,9 @@ enum Tok {
     PrintCell(Option<VarRef>), // #age. (Some(variable)) ou #. (None = case courante)
     Copy(VarRef, VarRef),  // age -> copie  (source, destination)
     Assign(u32, VarRef),   // 1000 -> total  (valeur, destination)
+    Push(VarRef),          // x -> pile
+    PushNum(u32),          // 5 -> pile
+    Pop(VarRef),           // pile -> x
     Load(Addr, VarRef),    // [adr] -> x     (adresse, variable qui reçoit)
     Store(VarRef, Addr),   // x -> [adr]     (variable, adresse)
     StoreNum(u32, Addr),   // 65 -> [adr]    (valeur, adresse)
@@ -460,6 +463,9 @@ fn read_dest(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Var
         *j += 1;
     }
     let name: String = chars[start..*j].iter().collect();
+    if name == "pile" {
+        lex_error(line, "'pile' n'est pas permis ici : calculez d'abord dans une variable, puis 'variable -> pile'");
+    }
     match consts.get(&name) {
         Some((Name::Var(a), _)) => *a,
         Some((Name::Func(_), _)) => lex_error(
@@ -522,12 +528,20 @@ fn read_bracket_addr(chars: &[char], j: &mut usize, line: usize, consts: &Consts
 
 /// Destination d'une flèche : une variable, ou la mémoire à une adresse [adr]
 enum Dest {
+    Stack,
     Var(VarRef),
     Mem(Addr),
 }
 
 fn read_dest_or_mem(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Dest {
     skip_spaces(chars, j);
+    // 'pile' : le dessus de la pile
+    if chars[*j..].starts_with(&['p', 'i', 'l', 'e'])
+        && !(*j + 4 < chars.len() && (chars[*j + 4].is_alphanumeric() || chars[*j + 4] == '_'))
+    {
+        *j += 4;
+        return Dest::Stack;
+    }
     if *j < chars.len() && chars[*j] == '[' {
         match read_bracket_addr(chars, j, line, consts) {
             Some(a) => Dest::Mem(a),
@@ -550,6 +564,12 @@ fn assign_value(tokens: &mut Vec<Token>, chars: &[char], k: usize, line: usize, 
             }
         }
         Dest::Mem(addr) => tokens.push(Token { tok: Tok::StoreNum(value, addr), line }),
+        Dest::Stack => {
+            tokens.push(Token { tok: Tok::PushNum(value), line });
+            if arrow_ahead(chars, j).is_some() {
+                lex_error(line, "'pile' termine la chaîne de flèches");
+            }
+        }
     }
     j
 }
@@ -571,6 +591,13 @@ fn read_arrows(tokens: &mut Vec<Token>, chars: &[char], j: &mut usize, line: usi
                 } else {
                     break;
                 }
+            }
+            Dest::Stack => {
+                tokens.push(Token { tok: Tok::Push(src), line });
+                if arrow_ahead(chars, *j).is_some() {
+                    lex_error(line, "'pile' termine la chaîne de flèches");
+                }
+                break;
             }
             Dest::Mem(addr) => {
                 tokens.push(Token { tok: Tok::Store(src, addr), line });
@@ -798,7 +825,7 @@ fn lex(src: &str) -> Vec<Token> {
                     i += 1;
                 }
                 let name: String = chars[name_start..i].iter().collect();
-                if ["C", "P", "V", "V8", "V16", "V32", "F", "si", "sinon", "tantque", "fin"].contains(&name.as_str()) {
+                if ["C", "P", "V", "V8", "V16", "V32", "F", "si", "sinon", "tantque", "fin", "pile"].contains(&name.as_str()) {
                     lex_error(line, &format!("'{}' est un nom réservé", name));
                 }
                 if let Some(&(_, prev)) = consts.get(&name) {
@@ -815,6 +842,7 @@ fn lex(src: &str) -> Vec<Token> {
                     }
                     let idx = fn_count;
                     fn_count += 1;
+                    consts.insert(name.clone(), (Name::Func(idx), line));
                     current_fn = Some((name, line, idx));
                     tokens.push(Token { tok: Tok::FnStart(idx), line });
                     continue;
@@ -926,15 +954,25 @@ fn lex(src: &str) -> Vec<Token> {
                 continue;
             }
 
-            // Appel d'une fonction : son nom suffit
-            if let Some((fname, _, _)) = &current_fn {
-                if *fname == word {
-                    lex_error(
-                        line,
-                        &format!("la fonction '{}' s'appelle elle-même : la récursion n'est pas encore possible", word),
-                    );
+            // pile -> x : dépile dans x
+            if word == "pile" {
+                match arrow_ahead(&chars, i) {
+                    Some(k) => {
+                        let mut j = k + 2;
+                        let dst = read_dest(&chars, &mut j, line, &consts);
+                        tokens.push(Token { tok: Tok::Pop(dst), line });
+                        if let Some(k2) = arrow_ahead(&chars, j) {
+                            j = k2;
+                            read_arrows(&mut tokens, &chars, &mut j, line, &consts, dst);
+                        }
+                        i = j;
+                    }
+                    None => lex_error(line, "'pile' s'utilise avec une flèche : 'x -> pile' ou 'pile -> x'"),
                 }
+                continue;
             }
+
+            // Appel d'une fonction : son nom suffit (une fonction peut s'appeler elle-même)
             if let Some((Name::Func(f), _)) = consts.get(&word) {
                 tokens.push(Token { tok: Tok::Call(*f), line });
                 continue;
@@ -1231,6 +1269,9 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
             Tok::Copy(src, dst) => {
                 out.push_str(&format!("&{}:{} ", src.enc(), dst.enc()));
             }
+            Tok::Push(v) => out.push_str(&format!("_{} ", v.enc())),
+            Tok::PushNum(n) => out.push_str(&format!("\\{} ", n)),
+            Tok::Pop(v) => out.push_str(&format!("/{} ", v.enc())),
             Tok::Load(addr, dst) => {
                 out.push_str(&format!("{{{}:{} ", enc_addr(addr), dst.enc()));
             }
@@ -1442,6 +1483,23 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                     arg2: dst.addr as i32,
                     arg3: src.w as i32 * 16 + dst.w as i32, // largeurs : source * 16 + destination
                 });
+                i = end;
+                continue;
+            }
+
+            '_' | '\\' | '/' => {
+                // _var push   \valeur push d'un nombre   /var pop
+                let end = bytes[i..].iter().position(|&b| b == b' ').map(|k| i + k).unwrap_or(bytes.len());
+                let body = std::str::from_utf8(&bytes[i + 1..end]).unwrap();
+                let dummy = VarRef { addr: 0, w: 1 };
+                let m = match c {
+                    '_' => MemOp { kind: 'P', addr: Addr::Const(0), var: VarRef::dec(body), value: 0 },
+                    '/' => MemOp { kind: 'O', addr: Addr::Const(0), var: VarRef::dec(body), value: 0 },
+                    _ => MemOp { kind: 'Q', addr: Addr::Const(0), var: dummy, value: body.parse().unwrap() },
+                };
+                p.mems.push(m);
+                let index = (p.mems.len() - 1) as i32;
+                p.emit(OpKind::Mem, index);
                 i = end;
                 continue;
             }
@@ -1832,6 +1890,17 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
 
             OpKind::Mem => {
                 let m = p.mems[op.arg as usize];
+                if matches!(m.kind, 'P' | 'Q' | 'O') {
+                    let fail = |msg: &str| {
+                        format!("{{ out.flush().unwrap(); eprintln!(\"Erreur d'exécution : {}\"); std::process::exit(1); }}", msg)
+                    };
+                    match m.kind {
+                        'P' => writeln!(out, "    unsafe {{ if SP >= STK_N {} STK[SP] = {}; SP += 1; }}", fail("pile pleine"), rd(m.var))?,
+                        'Q' => writeln!(out, "    unsafe {{ if SP >= STK_N {} STK[SP] = {}u32; SP += 1; }}", fail("pile pleine"), m.value)?,
+                        _ => writeln!(out, "    unsafe {{ if SP == 0 {} SP -= 1; let v = STK[SP]; {} }}", fail("pile vide"), wr(m.var, "v"))?,
+                    }
+                    continue;
+                }
                 // l'adresse : le contenu d'une variable (ramené dans la bande) ou un nombre fixe
                 let addr = match m.addr {
                     Addr::Var(v) => format!("({} as usize) % {}", rd(v), TAPE_SIZE),
@@ -1924,7 +1993,7 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
     let uses_input = uses_in || uses_readstr;
 
     writeln!(out, "// Fichier généré automatiquement par bfc-rs. Ne pas éditer à la main.")?;
-    writeln!(out, "#![allow(unused_assignments, unused_mut, unused_variables, dead_code, unused_parens)]")?;
+    writeln!(out, "#![allow(unknown_lints, static_mut_refs, unused_assignments, unused_mut, unused_variables, dead_code, unused_parens)]")?;
     let mut imports = vec!["self", "Write"];
     if uses_in {
         imports.push("Read");
@@ -1934,6 +2003,13 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
     }
     writeln!(out, "use std::io::{{{}}};", imports.join(", "))?;
     writeln!(out)?;
+    if p.mems.iter().any(|m| matches!(m.kind, 'P' | 'Q' | 'O')) {
+        writeln!(out, "#[allow(unknown_lints, static_mut_refs)]")?;
+        writeln!(out, "const STK_N: usize = 1_000_000;")?;
+        writeln!(out, "static mut STK: [u32; STK_N] = [0; STK_N];")?;
+        writeln!(out, "static mut SP: usize = 0;")?;
+        writeln!(out)?;
+    }
 
     // On sépare le corps des fonctions du programme principal
     let mut funcs: Vec<Vec<Op>> = Vec::new();
