@@ -11,6 +11,7 @@ const MAX_REPEAT: usize = 1_000_000;
 enum Name {
     Const(i64),   // constante : une valeur connue à la compilation
     Var(usize),   // variable : le numéro de sa case mémoire
+    Func(usize),  // fonction : son numéro
 }
 type Consts = HashMap<String, (Name, usize)>; // nom → (sens, ligne de définition)
 
@@ -54,6 +55,9 @@ enum Tok {
     While(usize, char, Rhs), // tantque a < b   (variable, comparaison, opérande)
     Else,                 // sinon
     End,                  // fin
+    FnStart(usize),       // F: nom   (début de la définition de la fonction n°)
+    FnEnd,                // :F       (fin de la définition)
+    Call(usize),          // carre    (appel de la fonction n°)
 }
 
 struct Token {
@@ -87,6 +91,9 @@ enum OpKind {
     While,
     Else,
     EndIf,
+    FnStart,
+    FnEnd,
+    Call,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -233,6 +240,10 @@ fn parse_factor(chars: &[char], i: &mut usize, line: usize, consts: &Consts) -> 
                     name, name
                 ),
             ),
+            Some((Name::Func(_), _)) => lex_error(
+                line,
+                &format!("'{}' est une fonction : elle s'appelle par son nom, elle n'a pas de valeur", name),
+            ),
             None => lex_error(line, &format!("constante inconnue : '{}'", name)),
         };
     }
@@ -345,6 +356,10 @@ fn read_condition(chars: &[char], j: &mut usize, line: usize, consts: &Consts, k
     let first: String = chars[name_start..*j].iter().collect();
     let src = match consts.get(&first) {
         Some((Name::Var(a), _)) => *a,
+        Some((Name::Func(_), _)) => lex_error(
+            line,
+            &format!("'{}' est une fonction : après '{}', écrivez d'abord une variable", first, keyword),
+        ),
         Some(_) => lex_error(
             line,
             &format!("'{}' est une constante : après '{}', écrivez d'abord une variable", first, keyword),
@@ -403,13 +418,17 @@ fn read_dest(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> usi
     let name: String = chars[start..*j].iter().collect();
     match consts.get(&name) {
         Some((Name::Var(a), _)) => *a,
+        Some((Name::Func(_), _)) => lex_error(
+            line,
+            &format!("'{}' est une fonction : on ne peut écrire que dans une variable", name),
+        ),
         Some(_) => lex_error(
             line,
             &format!("'{}' est une constante : on ne peut écrire que dans une variable", name),
         ),
         None => lex_error(
             line,
-            &format!("variable inconnue : '{}' (déclarez-la avec V:{}=0)", name, name),
+            &format!("variable inconnue : '{}' (déclarez-la avec V: {} = 0)", name, name),
         ),
     }
 }
@@ -436,7 +455,9 @@ fn lex(src: &str) -> Vec<Token> {
     let chars: Vec<char> = src.chars().collect();
     let mut tokens: Vec<Token> = Vec::new();
     let mut consts: Consts = HashMap::new();
-    let mut next_var: usize = 0; // NOUVEAU : prochaine case libre pour une variable
+    let mut next_var: usize = 0; // prochaine case libre pour une variable
+    let mut current_fn: Option<(String, usize, usize)> = None; // fonction en cours : (nom, ligne, numéro)
+    let mut fn_count: usize = 0; // nombre de fonctions définies
     let mut i = 0;
     let mut line = 1;
 
@@ -493,6 +514,23 @@ fn lex(src: &str) -> Vec<Token> {
                 j += 1;
             }
             i = j;
+            continue;
+        }
+
+        // :F ferme la définition d'une fonction
+        if c == ':'
+            && i + 1 < chars.len()
+            && chars[i + 1] == 'F'
+            && !(i + 2 < chars.len() && (chars[i + 2].is_alphanumeric() || chars[i + 2] == '_'))
+        {
+            match current_fn.take() {
+                None => lex_error(line, "':F' sans 'F:' (aucune fonction n'est ouverte)"),
+                Some((name, _, idx)) => {
+                    consts.insert(name, (Name::Func(idx), line));
+                    tokens.push(Token { tok: Tok::FnEnd, line });
+                }
+            }
+            i += 2;
             continue;
         }
 
@@ -571,10 +609,10 @@ fn lex(src: &str) -> Vec<Token> {
             }
             let word: String = chars[start..i].iter().collect();
 
-            // MODIFIÉ : définition d'une constante (C:) ou d'une variable (V:)
-            if (word == "C" || word == "V") && i < chars.len() && chars[i] == ':' {
-                let is_var = word == "V";
+            // Définition : C: nom = valeur   V: nom = valeur   F: nom ... :F
+            if (word == "C" || word == "V" || word == "F") && i < chars.len() && chars[i] == ':' {
                 i += 1;
+                skip_spaces(&chars, &mut i);
                 if i >= chars.len() || !(chars[i].is_alphabetic() || chars[i] == '_') {
                     lex_error(line, &format!("nom attendu après '{}:'", word));
                 }
@@ -583,15 +621,41 @@ fn lex(src: &str) -> Vec<Token> {
                     i += 1;
                 }
                 let name: String = chars[name_start..i].iter().collect();
-                if ["C", "P", "V", "si", "sinon", "tantque", "fin"].contains(&name.as_str()) {
+                if ["C", "P", "V", "F", "si", "sinon", "tantque", "fin"].contains(&name.as_str()) {
                     lex_error(line, &format!("'{}' est un nom réservé", name));
                 }
                 if let Some(&(_, prev)) = consts.get(&name) {
                     lex_error(line, &format!("'{}' est déjà défini (ligne {})", name, prev));
                 }
+
+                // F: nom   → début d'une fonction (le corps suit, jusqu'à :F)
+                if word == "F" {
+                    if let Some((fname, fline, _)) = &current_fn {
+                        lex_error(
+                            line,
+                            &format!("une fonction ne peut pas en contenir une autre ('{}' est ouverte depuis la ligne {})", fname, fline),
+                        );
+                    }
+                    let idx = fn_count;
+                    fn_count += 1;
+                    current_fn = Some((name, line, idx));
+                    tokens.push(Token { tok: Tok::FnStart(idx), line });
+                    continue;
+                }
+                if let Some((fname, fline, _)) = &current_fn {
+                    lex_error(
+                        line,
+                        &format!(
+                            "'{}:' n'est pas permis dans la fonction '{}' (ligne {}) : déclarez-le avant la fonction",
+                            word, fname, fline
+                        ),
+                    );
+                }
+                let is_var = word == "V";
+
                 skip_spaces(&chars, &mut i);
                 if i >= chars.len() || chars[i] != '=' {
-                    lex_error(line, &format!("'=' attendu après '{}:{}'", word, name));
+                    lex_error(line, &format!("'=' attendu après '{}: {}'", word, name));
                 }
                 i += 1;
                 skip_spaces(&chars, &mut i);
@@ -675,6 +739,20 @@ fn lex(src: &str) -> Vec<Token> {
                 continue;
             }
 
+            // Appel d'une fonction : son nom suffit
+            if let Some((fname, _, _)) = &current_fn {
+                if *fname == word {
+                    lex_error(
+                        line,
+                        &format!("la fonction '{}' s'appelle elle-même : la récursion n'est pas encore possible", word),
+                    );
+                }
+            }
+            if let Some((Name::Func(f), _)) = consts.get(&word) {
+                tokens.push(Token { tok: Tok::Call(*f), line });
+                continue;
+            }
+
             // Nom connu : une constante s'utilise comme un nombre
             // (une variable donne ici une erreur explicite)
             if consts.contains_key(&word) {
@@ -753,12 +831,15 @@ fn lex(src: &str) -> Vec<Token> {
         }
         i += 1;
     }
+    if let Some((name, l, _)) = &current_fn {
+        lex_error(*l, &format!("la fonction '{}' n'est jamais fermée (il manque ':F')", name));
+    }
     tokens
 }
 
 fn check_brackets(tokens: &[Token]) {
     // pile des blocs ouverts : (genre, ligne, 'sinon' déjà vu ?)
-    // genre : '[' boucle crochets, 's' un "si", 't' un "tantque"
+    // genre : '[' boucle crochets, 's' un "si", 't' un "tantque", 'f' une fonction
     let mut stack: Vec<(char, usize, bool)> = Vec::new();
     for t in tokens {
         match &t.tok {
@@ -776,7 +857,34 @@ fn check_brackets(tokens: &[Token]) {
                     eprintln!("Erreur ligne {} : ']' alors que le 'tantque' de la ligne {} n'est pas fermé (il manque 'fin')", t.line, l);
                     exit(1);
                 }
+                Some(('f', l, _)) => {
+                    eprintln!("Erreur ligne {} : ']' sans '[' dans la fonction de la ligne {}", t.line, l);
+                    exit(1);
+                }
                 Some(_) => {}
+            },
+            Tok::FnStart(_) => {
+                if let Some((_, l, _)) = stack.last() {
+                    eprintln!("Erreur ligne {} : une fonction se définit en dehors de toute boucle ou condition (bloc ouvert ligne {})", t.line, l);
+                    exit(1);
+                }
+                stack.push(('f', t.line, false));
+            }
+            Tok::FnEnd => match stack.pop() {
+                Some(('f', _, _)) => {}
+                Some((kind, l, _)) => {
+                    let nom = match kind {
+                        's' => "le 'si'",
+                        't' => "le 'tantque'",
+                        _ => "la boucle '['",
+                    };
+                    eprintln!("Erreur ligne {} : ':F' alors que {} de la ligne {} n'est pas fermé", t.line, nom, l);
+                    exit(1);
+                }
+                None => {
+                    eprintln!("Erreur ligne {} : ':F' sans 'F:'", t.line);
+                    exit(1);
+                }
             },
             Tok::If(..) => stack.push(('s', t.line, false)),
             Tok::While(..) => stack.push(('t', t.line, false)),
@@ -815,6 +923,7 @@ fn check_brackets(tokens: &[Token]) {
         match kind {
             's' => eprintln!("Erreur : le 'si' de la ligne {} n'est jamais fermé (il manque 'fin')", line),
             't' => eprintln!("Erreur : le 'tantque' de la ligne {} n'est jamais fermé (il manque 'fin')", line),
+            'f' => eprintln!("Erreur : la fonction de la ligne {} n'est jamais fermée (il manque ':F')", line),
             _ => {
                 let n = stack.iter().filter(|(k, _, _)| *k == '[').count();
                 eprintln!("Erreur : {} '[' non fermé(s) (le dernier à la ligne {})", n, line);
@@ -886,6 +995,17 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
                     Rhs::Num(n) => ('n', *n as usize),
                 };
                 out.push_str(&format!("%{}:{}:{}{} ", src, cmp, kind, val));
+            }
+            Tok::FnStart(idx) => {
+                out.push('(');
+                out.push_str(&idx.to_string());
+                out.push(' ');
+            }
+            Tok::FnEnd => out.push_str(") "),
+            Tok::Call(idx) => {
+                out.push('*');
+                out.push_str(&idx.to_string());
+                out.push(' ');
             }
             Tok::Else => out.push_str("| "),
             Tok::End => out.push_str("; "),
@@ -1066,6 +1186,20 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                 continue;
             }
 
+            '(' | '*' => {
+                // (n  début de la fonction n     *n  appel de la fonction n
+                let mut j = i + 1;
+                let mut n: usize = 0;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    n = n.saturating_mul(10).saturating_add((bytes[j] - b'0') as usize);
+                    j += 1;
+                }
+                p.emit(if c == '(' { OpKind::FnStart } else { OpKind::Call }, n as i32);
+                i = j;
+                continue;
+            }
+            ')' => p.emit(OpKind::FnEnd, 0),
+
             '|' => p.emit(OpKind::Else, 0),
             ';' => p.emit(OpKind::EndIf, 0),
 
@@ -1167,46 +1301,10 @@ fn optimize_loops(ops: &[Op]) -> Vec<Op> {
     out
 }
 
-/* ── Génération du code Rust ──
-   Jz/Jnz sont toujours parfaitement imbriqués (garanti par check_brackets
-   + la pile loop_stack), donc on peut les traduire directement en
-   `while tape[ptr] != 0 { ... }` sans avoir besoin de goto/labels. */
-
-fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
-    let moves_ptr = p.ops.iter().any(|op| {
-        matches!(op.kind, OpKind::Move | OpKind::ScanR | OpKind::ScanL | OpKind::Goto)
-    });
-    let uses_in = p.ops.iter().any(|op| matches!(op.kind, OpKind::In));
-    let uses_readstr = p.ops.iter().any(|op| matches!(op.kind, OpKind::ReadStr));
-    let uses_input = uses_in || uses_readstr;
-
-    writeln!(out, "// Fichier généré automatiquement par bfc-rs. Ne pas éditer à la main.")?;
-    writeln!(out, "#![allow(unused_assignments, unused_mut, unused_variables)]")?;
-    let mut imports = vec!["self", "Write"];
-    if uses_in {
-        imports.push("Read");
-    }
-    if uses_readstr {
-        imports.push("BufRead");
-    }
-    writeln!(out, "use std::io::{{{}}};", imports.join(", "))?;
-    writeln!(out)?;
-    writeln!(out, "fn main() {{")?;
-    writeln!(out, "    let mut tape: [u8; {}] = [0; {}];", TAPE_SIZE, TAPE_SIZE)?;
-    if moves_ptr {
-        writeln!(out, "    let mut ptr: usize = 0;")?;
-    } else {
-        writeln!(out, "    let ptr: usize = 0;")?;
-    }
-    if uses_input {
-        writeln!(out, "    let stdin = io::stdin();")?;
-        writeln!(out, "    let mut stdin_lock = stdin.lock();")?;
-    }
-    writeln!(out, "    let stdout = io::stdout();")?;
-    writeln!(out, "    let mut out = io::BufWriter::new(stdout.lock());")?;
-    writeln!(out)?;
-
-    for op in &p.ops {
+/// Écrit le code Rust d'une suite d'opérations (le programme principal ou le corps d'une fonction).
+/// in_fn : vrai si on est dans le corps d'une fonction (les variables tape, out... y sont des références).
+fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_fn: bool) -> io::Result<()> {
+    for op in ops {
         match op.kind {
             OpKind::Add => {
                 // wrapping_add : arithmétique modulo 256, comme unsigned char en C
@@ -1392,8 +1490,103 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
                 }
             }
 
+
+            OpKind::Call => {
+                if in_fn {
+                    writeln!(out, "    f{}(tape, &mut ptr, out{});", op.arg, if uses_input { ", stdin_lock" } else { "" })?;
+                } else {
+                    writeln!(
+                        out,
+                        "    f{}(&mut tape, &mut ptr, &mut out{});",
+                        op.arg,
+                        if uses_input { ", &mut stdin_lock" } else { "" }
+                    )?;
+                }
+            }
+
+            OpKind::FnStart | OpKind::FnEnd => {}
         }
     }
+    Ok(())
+}
+
+/* ── Génération du code Rust ──
+   Jz/Jnz sont toujours parfaitement imbriqués (garanti par check_brackets
+   + la pile loop_stack), donc on peut les traduire directement en
+   `while tape[ptr] != 0 { ... }` sans avoir besoin de goto/labels. */
+
+fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
+    let moves_ptr = p.ops.iter().any(|op| {
+        matches!(op.kind, OpKind::Move | OpKind::ScanR | OpKind::ScanL | OpKind::Goto | OpKind::Call)
+    });
+    let uses_in = p.ops.iter().any(|op| matches!(op.kind, OpKind::In));
+    let uses_readstr = p.ops.iter().any(|op| matches!(op.kind, OpKind::ReadStr));
+    let uses_input = uses_in || uses_readstr;
+
+    writeln!(out, "// Fichier généré automatiquement par bfc-rs. Ne pas éditer à la main.")?;
+    writeln!(out, "#![allow(unused_assignments, unused_mut, unused_variables, dead_code)]")?;
+    let mut imports = vec!["self", "Write"];
+    if uses_in {
+        imports.push("Read");
+    }
+    if uses_readstr {
+        imports.push("BufRead");
+    }
+    writeln!(out, "use std::io::{{{}}};", imports.join(", "))?;
+    writeln!(out)?;
+
+    // On sépare le corps des fonctions du programme principal
+    let mut funcs: Vec<Vec<Op>> = Vec::new();
+    let mut main_ops: Vec<Op> = Vec::new();
+    let mut current: Option<usize> = None;
+    for op in &p.ops {
+        match op.kind {
+            OpKind::FnStart => {
+                funcs.push(Vec::new());
+                current = Some(funcs.len() - 1);
+            }
+            OpKind::FnEnd => current = None,
+            _ => match current {
+                Some(f) => funcs[f].push(*op),
+                None => main_ops.push(*op),
+            },
+        }
+    }
+
+    // Chaque fonction devient une fonction Rust : f0, f1, ...
+    for (k, body) in funcs.iter().enumerate() {
+        write!(
+            out,
+            "fn f{}(tape: &mut [u8; {}], pp: &mut usize, out: &mut io::BufWriter<io::StdoutLock<'static>>",
+            k, TAPE_SIZE
+        )?;
+        if uses_input {
+            write!(out, ", stdin_lock: &mut io::StdinLock<'static>")?;
+        }
+        writeln!(out, ") {{")?;
+        writeln!(out, "    let mut ptr: usize = *pp;")?;
+        gen_ops(p, body, &mut out, uses_input, true)?;
+        writeln!(out, "    *pp = ptr;")?;
+        writeln!(out, "}}")?;
+        writeln!(out)?;
+    }
+
+    writeln!(out, "fn main() {{")?;
+    writeln!(out, "    let mut tape: [u8; {}] = [0; {}];", TAPE_SIZE, TAPE_SIZE)?;
+    if moves_ptr {
+        writeln!(out, "    let mut ptr: usize = 0;")?;
+    } else {
+        writeln!(out, "    let ptr: usize = 0;")?;
+    }
+    if uses_input {
+        writeln!(out, "    let stdin = io::stdin();")?;
+        writeln!(out, "    let mut stdin_lock = stdin.lock();")?;
+    }
+    writeln!(out, "    let stdout = io::stdout();")?;
+    writeln!(out, "    let mut out = io::BufWriter::new(stdout.lock());")?;
+    writeln!(out)?;
+
+    gen_ops(p, &main_ops, &mut out, uses_input, false)?;
 
     writeln!(out, "    out.flush().unwrap();")?;
     writeln!(out, "}}")?;

@@ -1,7 +1,11 @@
 #!/bin/bash
-# Compare le compilateur actuel (./bfc) avec la référence (./bfc_avant)
+# Compare le Rust généré par ./bfc_avant (référence) et par ./bfc (nouveau),
+# en ignorant l'en-tête du fichier (commentaire, #![allow], use).
+F='^// Fichier|^#!\[allow|^use std::io'
 for f in examples/*.bf; do
-  ./bfc_avant "$f" --emit-rs > /dev/null 2>&1 && mv "${f%.bf}.rs" /tmp/avant.rs
-  ./bfc "$f" --emit-rs > /dev/null 2>&1 && mv "${f%.bf}.rs" /tmp/apres.rs
-  diff -q /tmp/avant.rs /tmp/apres.rs > /dev/null && echo "OK    $f" || echo "DIFF  $f"
+  n="${f%.bf}"
+  rm -f "$n.rs"; ./bfc_avant "$f" --emit-rs > /tmp/a.txt 2>&1; grep -vE "$F" "$n.rs" >> /tmp/a.txt 2>/dev/null
+  rm -f "$n.rs"; ./bfc "$f" --emit-rs > /tmp/b.txt 2>&1; grep -vE "$F" "$n.rs" >> /tmp/b.txt 2>/dev/null
+  if cmp -s /tmp/a.txt /tmp/b.txt; then echo "OK    $f"; else echo "DIFF  $f"; fi
 done
+rm -f examples/*.rs

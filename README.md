@@ -22,13 +22,14 @@ Tout programme Brainfuck classique fonctionne tel quel.
 10. [Calculs sur variables](#calculs-sur-variables)
 11. [Conditions](#conditions)
 12. [Boucles](#boucles)
-13. [Mots réservés](#mots-réservés)
-14. [Exemples complets](#exemples-complets)
-15. [Optimisations](#optimisations)
-16. [Messages d'erreur](#messages-derreur)
-17. [Pièges à éviter](#pièges-à-éviter)
-18. [Organisation du projet](#organisation-du-projet)
-19. [Feuille de route](#feuille-de-route)
+13. [Fonctions](#fonctions)
+14. [Mots réservés](#mots-réservés)
+15. [Exemples complets](#exemples-complets)
+16. [Optimisations](#optimisations)
+17. [Messages d'erreur](#messages-derreur)
+18. [Pièges à éviter](#pièges-à-éviter)
+19. [Organisation du projet](#organisation-du-projet)
+20. [Feuille de route](#feuille-de-route)
 
 ---
 
@@ -181,12 +182,13 @@ Un nombre affiché vaut au plus 255 quand il vient d'une case (`#age.`, `#.`). U
 Une constante est une valeur **connue à la compilation**, qui n'occupe aucune case.
 
 ```
-C:taille=40
-C:double=taille*2
+C: taille = 40
+C: double = taille*2
 #taille. " ". #double. "\n".        // 40 80
 ```
 
-- Se déclare avec `C:nom=valeur`. La valeur peut être un calcul, ou une autre constante.
+- Se déclare avec `C: nom = valeur`. La valeur peut être un calcul, ou une autre constante. Les espaces sont libres : `C:nom=valeur` et `C: nom = valeur` sont équivalents.
+- Une constante est un **nombre** : les constantes de texte n'existent pas encore (`C: chien = caniche` donne une erreur).
 - S'utilise partout où un nombre est attendu : `taille+` ajoute 40, `taille=` met 40 dans la case.
 - Un nom ne peut être défini qu'une fois (constantes et variables partagent les mêmes noms).
 - Un nom commence par une lettre ou `_`, puis lettres, chiffres ou `_`.
@@ -198,14 +200,14 @@ C:double=taille*2
 Une variable est une **case de la bande** à laquelle on donne un nom.
 
 ```
-V:age=25
-V:note=12
+V: age = 25
+V: note = 12
 #age. " ". #note. "\n".            // 25 12
 P -> age 30=                       // age devient 30
 #age. "\n".                        // 30
 ```
 
-- `V:nom=valeur` réserve automatiquement la prochaine case libre (0, 1, 2...) et y met la valeur. Le pointeur se retrouve **sur la dernière variable déclarée**.
+- `V: nom = valeur` (ou `V:nom=valeur`, les espaces sont libres) réserve automatiquement la prochaine case libre (0, 1, 2...) et y met la valeur. Le pointeur se retrouve **sur la dernière variable déclarée**.
 - `P -> nom` place le pointeur sur la variable. `P` se lit « pointeur ».
 - `P -> 17` place le pointeur directement sur la case 17. Les constantes et les calculs sont acceptés : `P -> taille`, `P -> (2+3)`.
 - Un nom de variable ne s'emploie pas comme un nombre : pour `age+`, écrivez `P -> age` puis `+`.
@@ -224,9 +226,9 @@ P -> 5  $                  // affiche Hi
 ## Copier une variable
 
 ```
-V:a=9
-V:b=0
-V:c=0
+V: a = 9
+V: b = 0
+V: c = 0
 a -> b -> c
 #a. #b. #c. "\n".          // 999
 ```
@@ -245,9 +247,9 @@ La source et la destination doivent être des variables déclarées. Le pointeur
 Les calculs se font **à l'exécution** et s'écrivent `source opération opérande -> destination`.
 
 ```
-V:a=7
-V:b=3
-V:t=0
+V: a = 7
+V: b = 3
+V: t = 0
 a + b -> t        // 10
 a - b -> t        // 4
 b - a -> t        // 252 (résultat modulo 256)
@@ -312,7 +314,7 @@ fin
 `tantque` répète son bloc **tant que la condition est vraie**. La condition s'écrit comme celle de `si`, et le bloc se termine par `fin`.
 
 ```
-V:i=1
+V: i = 1
 tantque i <= 5
   #i. " ".
   i + 1 -> i
@@ -329,9 +331,9 @@ fin
 Tableau de multiplication (3 lignes) :
 
 ```
-V:i=1
-V:j=0
-V:p=0
+V: i = 1
+V: j = 0
+V: p = 0
 tantque i <= 3
   tantque j < 3
     j + 1 -> j
@@ -351,7 +353,7 @@ Affiche `1 2 3`, `2 4 6`, `3 6 9`, une ligne par valeur de `i`.
 C'est la boucle classique du Brainfuck : elle répète tant que **la case sous le pointeur** n'est pas 0. Pour compter, on utilise une variable qui descend jusqu'à 0, et on garde le pointeur dessus.
 
 ```
-V:n=5
+V: n = 5
 [ #n. " ". - ]             // le pointeur est sur n : affiche 5 4 3 2 1
 "\n".
 ```
@@ -362,13 +364,90 @@ Les calculs, les copies, les conditions et les affichages ne déplacent pas le p
 
 ---
 
+## Fonctions
+
+Une fonction regroupe des instructions sous un nom, pour les réutiliser. Elle s'ouvre avec `F:` et se ferme avec `:F`. On l'appelle en écrivant son nom.
+
+```
+V: a = 7
+V: r = 0
+F: carre a * a -> r :F       // définition : rien ne s'exécute encore
+
+carre                        // appel : r vaut 49
+#r. "\n".                    // 49
+a + 1 -> a
+carre                        // r vaut 64
+#r. "\n".                    // 64
+```
+
+Une définition peut aussi s'écrire sur plusieurs lignes :
+
+```
+F: affiche
+  #a. " au carre = ". #r. "\n".
+:F
+```
+
+Règles :
+
+- **Pas de paramètres ni de valeur de retour** : une fonction lit et écrit les variables, qui sont partagées avec le reste du programme. Dans l'exemple, `a` est l'« entrée » et `r` la « sortie ».
+- **Une fonction doit être définie avant d'être appelée.** Une fonction peut en appeler une autre définie plus haut :
+
+  ```
+  F: tout
+    carre
+    affiche
+  :F
+  ```
+
+- **Les variables et constantes se déclarent avant la fonction**, jamais dedans (`V:` et `C:` y sont refusés).
+- **Pas de récursion** : une fonction ne peut pas s'appeler elle-même (pour l'instant).
+- **On ne peut pas définir une fonction dans une autre fonction, ni à l'intérieur d'une boucle ou d'une condition.**
+- Le corps d'une fonction peut contenir tout le langage : calculs, `si`, `tantque`, `[ ]`, affichages, lecture au clavier (`,` et `@`).
+- **Le pointeur n'est pas protégé** : si une fonction déplace le pointeur, il reste déplacé après l'appel. À vous de le replacer avec `P -> nom` si besoin.
+- Un nom de fonction est unique, comme celui d'une variable ou d'une constante, et il ne s'utilise pas comme un nombre.
+- Chaque fonction devient une vraie fonction Rust dans le code généré : elle n'est pas recopiée à chaque appel.
+
+Exemple avec une condition :
+
+```
+V: a = 4
+V: r = 0
+F: parite
+  a % 2 -> r
+  si r == 0 "pair\n". sinon "impair\n". fin
+:F
+parite                        // pair
+a + 1 -> a
+parite                        // impair
+```
+
+Exemple avec une boucle :
+
+```
+V: i = 1
+V: s = 0
+V: n = 5
+F: somme_jusqua_n
+  tantque i <= n
+    s + i -> s
+    i + 1 -> i
+  fin
+:F
+somme_jusqua_n
+#s. "\n".                     // 15
+```
+
+---
+
 ## Mots réservés
 
 | Mot | Usage |
 |---|---|
-| `C` | déclarer une constante (`C:nom=valeur`) |
-| `V` | déclarer une variable (`V:nom=valeur`) |
+| `C` | déclarer une constante (`C: nom = valeur`) |
+| `V` | déclarer une variable (`V: nom = valeur`) |
 | `P` | placer le pointeur (`P -> ...`) |
+| `F` | définir une fonction (`F: nom ... :F`) |
 | `si`, `sinon`, `tantque`, `fin` | conditions et boucles |
 
 Ils ne peuvent pas servir de noms de constantes ou de variables.
@@ -380,8 +459,8 @@ Ils ne peuvent pas servir de noms de constantes ou de variables.
 ### Somme de 1 à 5
 
 ```
-V:i=5
-V:somme=0
+V: i = 5
+V: somme = 0
 P -> i
 [ somme + i -> somme
   i - 1 -> i ]
@@ -391,8 +470,8 @@ P -> i
 ### Factorielle de 5
 
 ```
-V:n=5
-V:r=1
+V: n = 5
+V: r = 1
 P -> n
 [ r * n -> r
   n - 1 -> n ]
@@ -404,9 +483,9 @@ La factorielle de 6 donnerait 720, qui dépasse 255 : le résultat serait pris m
 ### Fizz sur les multiples de 3
 
 ```
-V:k=15
-V:i=0
-V:r=0
+V: k = 15
+V: i = 0
+V: r = 0
 P -> k
 [ i + 1 -> i
   i % 3 -> r
@@ -428,10 +507,10 @@ Affiche `1`, `2`, `Fizz`, `4`, `5`, `Fizz`... un par ligne.
 ### Comparer avec une constante
 
 ```
-C:max=100
-V:x=70
-V:y=50
-V:s=0
+C: max = 100
+V: x = 70
+V: y = 50
+V: s = 0
 x + y -> s
 si s > max "grand\n". sinon "petit\n". fin       // grand
 ```
@@ -472,12 +551,20 @@ Les erreurs indiquent la ligne du problème.
 | `le 'tantque' de la ligne L n'est jamais fermé (il manque 'fin')` | un `tantque` sans `fin` |
 | `'sinon' dans le 'tantque' de la ligne L` | `sinon` n'existe que pour `si` |
 | `'fin' sans 'si' ni 'tantque'` | `fin` sans bloc ouvert |
+| `':F' sans 'F:' (aucune fonction n'est ouverte)` | `:F` sans définition ouverte |
+| `la fonction 'x' n'est jamais fermée (il manque ':F')` | `F:` sans `:F` |
+| `une fonction ne peut pas en contenir une autre` | `F:` à l'intérieur d'une fonction |
+| `une fonction se définit en dehors de toute boucle ou condition` | `F:` à l'intérieur d'un `[ ]`, d'un `si` ou d'un `tantque` |
+| `'V:' n'est pas permis dans la fonction 'x'` | `V:` ou `C:` dans une fonction |
+| `la fonction 'x' s'appelle elle-même` | récursion |
+| `':F' alors que le 'si' de la ligne L n'est pas fermé` | un bloc ouvert dans la fonction n'est pas fermé |
+| `'x' est une fonction : elle s'appelle par son nom, elle n'a pas de valeur` | fonction utilisée comme un nombre |
 | `'x' est déjà défini (ligne L)` | nom utilisé deux fois |
-| `'x' est un nom réservé` | nom interdit (`C`, `V`, `P`, `si`, `sinon`, `tantque`, `fin`) |
+| `'x' est un nom réservé` | nom interdit (`C`, `V`, `P`, `F`, `si`, `sinon`, `tantque`, `fin`) |
 | `constante inconnue : 'x'` | nom utilisé sans avoir été défini |
 | `'x' est une variable : utilisez 'P -> x' pour vous placer dessus` | variable utilisée comme un nombre |
 | `'x' est une variable : écrivez '#x.' pour afficher sa valeur` | `#x` sans le point final |
-| `variable inconnue : 'x' (déclarez-la avec V:x=0)` | destination d'une copie ou d'un calcul non déclarée |
+| `variable inconnue : 'x' (déclarez-la avec V: x = 0)` | destination d'une copie ou d'un calcul non déclarée |
 | `'x' est une constante : on ne peut écrire que dans une variable` | destination qui est une constante |
 | `'->' attendu : écrivez par exemple 'a + b -> total'` | calcul sans flèche |
 | `comparaison attendue après la variable : ==, !=, <, >, <= ou >=` | condition incomplète |
@@ -498,7 +585,8 @@ Les erreurs indiquent la ligne du problème.
 - **Les variables sont des cases voisines.** `$` affiche jusqu'à la première case à 0 : si deux variables se suivent, elles seront lues comme un même texte. Placez une variable à 0 pour marquer la fin.
 - **Les déplacements `<` et `>` peuvent quitter une variable.** Revenez avec `P -> nom`.
 - **Une case ne dépasse pas 255.** Les résultats sont pris modulo 256.
-- **Les commentaires libres sont risqués** : un mot comme `si`, `fin`, `tantque` ou le nom d'une variable est interprété. Utilisez `//`.
+- **Les commentaires libres sont risqués** : un mot comme `si`, `fin`, `tantque`, le nom d'une variable ou celui d'une fonction est interprété. Utilisez `//`.
+- **Une faute de frappe dans un nom de fonction n'est pas signalée** : un mot inconnu est traité comme un commentaire, donc `carré` (avec accent) au lieu de `carre` ne fait simplement rien.
 - **Boucle infinie** : `tantque a < 10` ne s'arrête jamais si `a` n'augmente pas. Vérifiez que la variable testée change dans le bloc.
 
 ---
@@ -519,11 +607,11 @@ bfc-rs/
 Les étapes du compilateur :
 
 1. **lex** : découpe le texte en jetons (nombres, noms, textes, instructions) avec leur numéro de ligne.
-2. **check_brackets** : vérifie les `[ ]`, les `si / sinon / fin` et les `tantque / fin`.
+2. **check_brackets** : vérifie les `[ ]`, les `si / sinon / fin`, les `tantque / fin` et les `F: / :F`.
 3. **lower** : transforme les jetons en un texte interne simplifié.
 4. **compile_to_ir** : produit une liste d'opérations (l'IR) en fusionnant ce qui peut l'être.
 5. **optimize_loops** : remplace les boucles simples par des opérations directes.
-6. **gen_rust** : écrit le programme Rust, puis `rustc -O` produit l'exécutable.
+6. **gen_rust** : écrit le programme Rust (une fonction Rust par fonction du langage), puis `rustc -O` produit l'exécutable.
 
 **Test de non-régression** : avant chaque modification, `cp bfc bfc_avant`. Ensuite `./build.sh` compare le Rust produit par les deux versions sur tous les exemples : `OK` si identique, `DIFF` sinon.
 
@@ -531,11 +619,12 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`.
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres).
 
 À venir :
 
-- mots réutilisables, à la Forth (`: nom ... ;`)
+- constantes et variables de texte (`C: chien = caniche`)
+- une pile pour passer des valeurs aux fonctions, et la récursion
 - nombres plus grands que 8 bits, tableaux, accès mémoire par adresse
 - opérations sur les bits
 - génération de code sans bibliothèque standard, pour viser un petit système d'exploitation
