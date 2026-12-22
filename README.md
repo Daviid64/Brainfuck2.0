@@ -18,18 +18,19 @@ Tout programme Brainfuck classique fonctionne tel quel.
 6. [Afficher du texte et des nombres](#afficher-du-texte-et-des-nombres)
 7. [Constantes](#constantes)
 8. [Variables et pointeur](#variables-et-pointeur)
-9. [Copier une variable](#copier-une-variable)
-10. [Calculs sur variables](#calculs-sur-variables)
-11. [Conditions](#conditions)
-12. [Boucles](#boucles)
-13. [Fonctions](#fonctions)
-14. [Mots réservés](#mots-réservés)
-15. [Exemples complets](#exemples-complets)
-16. [Optimisations](#optimisations)
-17. [Messages d'erreur](#messages-derreur)
-18. [Pièges à éviter](#pièges-à-éviter)
-19. [Organisation du projet](#organisation-du-projet)
-20. [Feuille de route](#feuille-de-route)
+9. [Grands nombres](#grands-nombres)
+10. [Copier une variable](#copier-une-variable)
+11. [Calculs sur variables](#calculs-sur-variables)
+12. [Conditions](#conditions)
+13. [Boucles](#boucles)
+14. [Fonctions](#fonctions)
+15. [Mots réservés](#mots-réservés)
+16. [Exemples complets](#exemples-complets)
+17. [Optimisations](#optimisations)
+18. [Messages d'erreur](#messages-derreur)
+19. [Pièges à éviter](#pièges-à-éviter)
+20. [Organisation du projet](#organisation-du-projet)
+21. [Feuille de route](#feuille-de-route)
 
 ---
 
@@ -64,6 +65,7 @@ Options :
 
 - Une bande de **30 000 cases**, numérotées à partir de 0.
 - Chaque case contient un nombre de **0 à 255**. Dépasser revient à 0 (`255 + 1 = 0`), et descendre sous 0 revient à 255.
+- Pour des nombres plus grands, une variable peut occuper **2 ou 4 cases consécutives** (voir [Grands nombres](#grands-nombres)).
 - Un **pointeur** désigne la case courante. Il est circulaire : après la dernière case, on revient à la première.
 - Au départ, toutes les cases valent 0 et le pointeur est sur la case 0.
 
@@ -173,7 +175,7 @@ Séquences d'échappement dans un texte : `\n` (retour à la ligne), `\t` (tabul
 #(0-5). "\n".             // -5
 ```
 
-Un nombre affiché vaut au plus 255 quand il vient d'une case (`#age.`, `#.`). Un nombre connu à la compilation (`#50.`, `#taille.`) peut être aussi grand que l'on veut.
+`#.` affiche une case : de 0 à 255. `#age.` affiche toute la variable, selon sa largeur (jusqu'à 255, 65 535 ou 4 294 967 295). Un nombre connu à la compilation (`#50.`, `#taille.`) peut être aussi grand que l'on veut.
 
 ---
 
@@ -223,6 +225,70 @@ P -> 5  $                  // affiche Hi
 
 ---
 
+## Grands nombres
+
+Une variable `V:` tient sur une case : de 0 à 255. Pour des nombres plus grands, on choisit sa largeur à la déclaration :
+
+| Déclaration | Taille | Valeurs possibles |
+|---|---|---|
+| `V: nom = valeur` (ou `V8:`) | 1 case | 0 à 255 |
+| `V16: nom = valeur` | 2 cases | 0 à 65 535 |
+| `V32: nom = valeur` | 4 cases | 0 à 4 294 967 295 |
+
+```
+V16: total = 1000
+V32: gros = 100000
+V: petit = 25
+#total. " ". #gros. " ". #petit. "\n".        // 1000 100000 25
+```
+
+- Les cases de la bande restent des octets. Un nombre de plusieurs octets occupe des cases **consécutives**, le **poids faible d'abord** : `V16: a = 258` met 2 dans la première case et 1 dans la suivante (258 = 1 × 256 + 2).
+- Les variables sont rangées dans l'ordre de déclaration, chacune sur le nombre de cases de sa largeur.
+- `P -> a` place le pointeur sur la **première case** (le poids faible). Les instructions classiques (`+`, `-`, `.`...) n'agissent que sur cette case.
+- Les calculs, les comparaisons, les copies et `#nom.` utilisent la valeur complète. Ils se mélangent librement : `a + b -> t` accepte des variables de largeurs différentes.
+- **Le résultat est coupé à la largeur de la destination** : `300 -> petit` donne 44 (300 modulo 256), et `V16` repart à 0 après 65 535.
+- Les nombres connus à la compilation (constantes, `1000`, `(2*3)`) vont jusqu'à 4 294 967 295 dans les calculs et les comparaisons.
+
+### Donner une valeur : `valeur -> variable`
+
+Après la déclaration, on change la valeur d'une variable avec une flèche :
+
+```
+V16: t = 0
+V32: u = 0
+C: k = 500
+1000 -> t              // t vaut 1000
+70000 -> t             // t vaut 4464 (70000 modulo 65536)
+k -> t -> u            // t et u valent 500
+4000000000 -> u        // u vaut 4000000000
+```
+
+Le nombre à gauche peut être un nombre, un caractère `'A'`, une constante ou un calcul entre parenthèses.
+
+### Exemples
+
+```
+V: n = 1
+V16: f = 1
+tantque n <= 8
+  f * n -> f
+  n + 1 -> n
+fin
+#f. "\n".                // 8! = 40320
+```
+
+```
+V: n = 1
+V32: f = 1
+tantque n <= 12
+  f * n -> f
+  n + 1 -> n
+fin
+#f. "\n".                // 12! = 479001600
+```
+
+---
+
 ## Copier une variable
 
 ```
@@ -238,7 +304,7 @@ a -> b -> c
 | `a -> b` | copie la valeur de `a` dans `b` (`a` ne change pas) |
 | `a -> b -> c` | copie en chaîne : `a` dans `b`, puis `b` dans `c` |
 
-La source et la destination doivent être des variables déclarées. Le pointeur ne bouge pas.
+La source et la destination doivent être des variables déclarées, de largeurs quelconques : la valeur est coupée à la largeur de la destination, ou complétée par des zéros si elle est plus large. Le pointeur ne bouge pas.
 
 ---
 
@@ -252,7 +318,7 @@ V: b = 3
 V: t = 0
 a + b -> t        // 10
 a - b -> t        // 4
-b - a -> t        // 252 (résultat modulo 256)
+b - a -> t        // 252 (résultat modulo 256, car t tient sur une case)
 a * b -> t        // 21
 a / b -> t        // 2
 a % b -> t        // 1
@@ -266,7 +332,8 @@ a + 5 -> a        // a devient 12
 | opérande (à droite) | une variable, un nombre, une constante, un caractère `'A'`, ou un calcul entre parenthèses `(2*3)` |
 | destination (après `->`) | une **variable** déclarée (peut être la source elle-même) |
 
-- Le résultat est toujours pris **modulo 256**.
+- Le résultat est coupé à la **largeur de la destination** (modulo 256 pour une variable `V:`, modulo 65 536 pour `V16:`, modulo 2³² pour `V32:`).
+- Les variables de largeurs différentes se mélangent : le calcul se fait sur les valeurs complètes.
 - Diviser par un nombre connu qui vaut 0 donne une erreur de compilation. Diviser par une **variable** qui vaut 0 arrête le programme avec `Erreur d'exécution : division par zéro`.
 - Le pointeur ne bouge pas.
 - Il n'existe pas encore de forme `5 - a -> t` : commencez par une variable.
@@ -289,7 +356,7 @@ fin
 | `<` / `>` | plus petit / plus grand |
 | `<=` / `>=` | plus petit ou égal / plus grand ou égal |
 
-- Après `si` : une **variable**, une comparaison, puis une variable, un nombre de 0 à 255, une constante ou un calcul entre parenthèses.
+- Après `si` : une **variable**, une comparaison, puis une variable, un nombre de 0 à 4 294 967 295, une constante ou un calcul entre parenthèses. La comparaison utilise les valeurs complètes, quelles que soient les largeurs.
 - `sinon` est facultatif ; `fin` est obligatoire.
 - Les `si` peuvent s'imbriquer entre eux et avec les boucles `[ ]`, à condition de se fermer dans l'ordre.
 - Les symboles `<` et `>` ne sont des comparaisons qu'**après `si`**. Partout ailleurs ils déplacent le pointeur, même juste après une condition : `si a < b >> 65+ . fin` compare, puis déplace de deux cases.
@@ -445,7 +512,7 @@ somme_jusqua_n
 | Mot | Usage |
 |---|---|
 | `C` | déclarer une constante (`C: nom = valeur`) |
-| `V` | déclarer une variable (`V: nom = valeur`) |
+| `V`, `V8`, `V16`, `V32` | déclarer une variable de 1, 1, 2 ou 4 cases (`V16: nom = valeur`) |
 | `P` | placer le pointeur (`P -> ...`) |
 | `F` | définir une fonction (`F: nom ... :F`) |
 | `si`, `sinon`, `tantque`, `fin` | conditions et boucles |
@@ -478,7 +545,7 @@ P -> n
 #r. "\n".                  // 120
 ```
 
-La factorielle de 6 donnerait 720, qui dépasse 255 : le résultat serait pris modulo 256.
+La factorielle de 6 donnerait 720, qui dépasse 255 : avec `V:` le résultat serait coupé à 208. Pour de plus grandes valeurs, déclarez `r` en `V16:` (jusqu'à 8!) ou en `V32:` (jusqu'à 12!).
 
 ### Fizz sur les multiples de 3
 
@@ -560,7 +627,7 @@ Les erreurs indiquent la ligne du problème.
 | `':F' alors que le 'si' de la ligne L n'est pas fermé` | un bloc ouvert dans la fonction n'est pas fermé |
 | `'x' est une fonction : elle s'appelle par son nom, elle n'a pas de valeur` | fonction utilisée comme un nombre |
 | `'x' est déjà défini (ligne L)` | nom utilisé deux fois |
-| `'x' est un nom réservé` | nom interdit (`C`, `V`, `P`, `F`, `si`, `sinon`, `tantque`, `fin`) |
+| `'x' est un nom réservé` | nom interdit (`C`, `V`, `V8`, `V16`, `V32`, `P`, `F`, `si`, `sinon`, `tantque`, `fin`) |
 | `constante inconnue : 'x'` | nom utilisé sans avoir été défini |
 | `'x' est une variable : utilisez 'P -> x' pour vous placer dessus` | variable utilisée comme un nombre |
 | `'x' est une variable : écrivez '#x.' pour afficher sa valeur` | `#x` sans le point final |
@@ -569,7 +636,10 @@ Les erreurs indiquent la ligne du problème.
 | `'->' attendu : écrivez par exemple 'a + b -> total'` | calcul sans flèche |
 | `comparaison attendue après la variable : ==, !=, <, >, <= ou >=` | condition incomplète |
 | `division par zéro` | `/ 0` ou `% 0` connu à la compilation |
-| `le diviseur doit être compris entre 1 et 255` | diviseur hors limites |
+| `le diviseur doit être compris entre 1 et 4294967295` | diviseur hors limites |
+| `la valeur comparée doit être comprise entre 0 et 4294967295` | nombre trop grand dans une condition |
+| `'V64:' n'existe pas : les largeurs possibles sont V8:, V16: et V32:` | largeur inconnue |
+| `un calcul s'écrit avec une seule flèche : 'a + b -> total'` | `a + b -> c -> d` (utilisez ensuite `c -> d` sur une autre ligne) |
 | `chaîne non fermée (il manque le guillemet final)` | guillemet oublié |
 | `caractère non fermé (il manque l'apostrophe finale)` | apostrophe oubliée |
 | `séquence d'échappement inconnue : \x` | un `\` suivi d'un caractère inconnu |
@@ -584,7 +654,8 @@ Les erreurs indiquent la ligne du problème.
 - **`#.` n'est plus un point simple** : `#.` affiche en chiffres la case courante, `.` affiche un caractère.
 - **Les variables sont des cases voisines.** `$` affiche jusqu'à la première case à 0 : si deux variables se suivent, elles seront lues comme un même texte. Placez une variable à 0 pour marquer la fin.
 - **Les déplacements `<` et `>` peuvent quitter une variable.** Revenez avec `P -> nom`.
-- **Une case ne dépasse pas 255.** Les résultats sont pris modulo 256.
+- **Une case ne dépasse pas 255, une variable `V16:` ne dépasse pas 65 535**, etc. Les résultats sont coupés à la largeur de la destination, sans erreur : `V: x = 200` puis `x + 100 -> x` donne 44.
+- **Une variable de plusieurs cases en occupe plusieurs.** `V16: a = 258` utilise deux cases consécutives : ne placez pas le pointeur dessus pour y écrire un seul octet par hasard.
 - **Les commentaires libres sont risqués** : un mot comme `si`, `fin`, `tantque`, le nom d'une variable ou celui d'une fonction est interprété. Utilisez `//`.
 - **Une faute de frappe dans un nom de fonction n'est pas signalée** : un mot inconnu est traité comme un commentaire, donc `carré` (avec accent) au lieu de `carre` ne fait simplement rien.
 - **Boucle infinie** : `tantque a < 10` ne s'arrête jamais si `a` n'augmente pas. Vérifiez que la variable testée change dans le bloc.
@@ -619,12 +690,12 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres).
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits.
 
 À venir :
 
 - constantes et variables de texte (`C: chien = caniche`)
 - une pile pour passer des valeurs aux fonctions, et la récursion
-- nombres plus grands que 8 bits, tableaux, accès mémoire par adresse
+- tableaux, accès mémoire par adresse (les adresses tiennent maintenant dans une variable `V16:`)
 - opérations sur les bits
 - génération de code sans bibliothèque standard, pour viser un petit système d'exploitation
