@@ -307,7 +307,48 @@ fin
 
 ## Boucles
 
-`[ ... ]` répète tant que **la case sous le pointeur** n'est pas 0. Pour compter, on utilise une variable qui descend jusqu'à 0, et on garde le pointeur dessus.
+### `tantque ... fin`
+
+`tantque` répète son bloc **tant que la condition est vraie**. La condition s'écrit comme celle de `si`, et le bloc se termine par `fin`.
+
+```
+V:i=1
+tantque i <= 5
+  #i. " ".
+  i + 1 -> i
+fin
+"\n".                      // 1 2 3 4 5
+```
+
+- La condition est testée **avant chaque tour** : si elle est fausse dès le départ, le bloc n'est jamais exécuté.
+- Elle lit la **case de la variable**, où que soit le pointeur : on peut déplacer le pointeur dans le bloc sans que le test soit faussé.
+- `sinon` n'existe pas dans un `tantque`.
+- Les `tantque`, les `si` et les `[ ]` s'imbriquent librement, à condition de se fermer dans l'ordre.
+- Attention aux boucles infinies : si la variable testée ne change jamais, le programme ne s'arrête pas.
+
+Tableau de multiplication (3 lignes) :
+
+```
+V:i=1
+V:j=0
+V:p=0
+tantque i <= 3
+  tantque j < 3
+    j + 1 -> j
+    i * j -> p
+    #p. " ".
+  fin
+  "\n".
+  i + 1 -> i
+  j - 3 -> j
+fin
+```
+
+Affiche `1 2 3`, `2 4 6`, `3 6 9`, une ligne par valeur de `i`.
+
+### `[ ... ]`
+
+C'est la boucle classique du Brainfuck : elle répète tant que **la case sous le pointeur** n'est pas 0. Pour compter, on utilise une variable qui descend jusqu'à 0, et on garde le pointeur dessus.
 
 ```
 V:n=5
@@ -316,6 +357,8 @@ V:n=5
 ```
 
 Les calculs, les copies, les conditions et les affichages ne déplacent pas le pointeur. Il est donc toujours sur la bonne case quand la boucle teste.
+
+`tantque` est plus pratique dès qu'on compare deux valeurs. `[ ]` reste utile pour le Brainfuck pur et pour tester « la case est-elle à 0 ? ».
 
 ---
 
@@ -326,7 +369,7 @@ Les calculs, les copies, les conditions et les affichages ne déplacent pas le p
 | `C` | déclarer une constante (`C:nom=valeur`) |
 | `V` | déclarer une variable (`V:nom=valeur`) |
 | `P` | placer le pointeur (`P -> ...`) |
-| `si`, `sinon`, `fin` | conditions |
+| `si`, `sinon`, `tantque`, `fin` | conditions et boucles |
 
 Ils ne peuvent pas servir de noms de constantes ou de variables.
 
@@ -424,10 +467,13 @@ Les erreurs indiquent la ligne du problème.
 | `']' sans '['` | un crochet fermant n'a pas de crochet ouvrant |
 | `N '[' non fermé(s) (le dernier à la ligne L)` | il manque des `]` |
 | `le 'si' de la ligne L n'est jamais fermé (il manque 'fin')` | un `si` sans `fin` |
-| `'fin' sans 'si'` / `'sinon' sans 'si'` | `fin` ou `sinon` sans `si` |
+| `'sinon' sans 'si'` | `sinon` en dehors d'un `si` |
 | `deuxième 'sinon' pour le 'si' de la ligne L` | deux `sinon` pour un même `si` |
+| `le 'tantque' de la ligne L n'est jamais fermé (il manque 'fin')` | un `tantque` sans `fin` |
+| `'sinon' dans le 'tantque' de la ligne L` | `sinon` n'existe que pour `si` |
+| `'fin' sans 'si' ni 'tantque'` | `fin` sans bloc ouvert |
 | `'x' est déjà défini (ligne L)` | nom utilisé deux fois |
-| `'x' est un nom réservé` | nom interdit (`C`, `V`, `P`, `si`, `sinon`, `fin`) |
+| `'x' est un nom réservé` | nom interdit (`C`, `V`, `P`, `si`, `sinon`, `tantque`, `fin`) |
 | `constante inconnue : 'x'` | nom utilisé sans avoir été défini |
 | `'x' est une variable : utilisez 'P -> x' pour vous placer dessus` | variable utilisée comme un nombre |
 | `'x' est une variable : écrivez '#x.' pour afficher sa valeur` | `#x` sans le point final |
@@ -452,7 +498,8 @@ Les erreurs indiquent la ligne du problème.
 - **Les variables sont des cases voisines.** `$` affiche jusqu'à la première case à 0 : si deux variables se suivent, elles seront lues comme un même texte. Placez une variable à 0 pour marquer la fin.
 - **Les déplacements `<` et `>` peuvent quitter une variable.** Revenez avec `P -> nom`.
 - **Une case ne dépasse pas 255.** Les résultats sont pris modulo 256.
-- **Les commentaires libres sont risqués** : un mot comme `si`, `fin` ou le nom d'une variable est interprété. Utilisez `//`.
+- **Les commentaires libres sont risqués** : un mot comme `si`, `fin`, `tantque` ou le nom d'une variable est interprété. Utilisez `//`.
+- **Boucle infinie** : `tantque a < 10` ne s'arrête jamais si `a` n'augmente pas. Vérifiez que la variable testée change dans le bloc.
 
 ---
 
@@ -472,7 +519,7 @@ bfc-rs/
 Les étapes du compilateur :
 
 1. **lex** : découpe le texte en jetons (nombres, noms, textes, instructions) avec leur numéro de ligne.
-2. **check_brackets** : vérifie les `[ ]` et les `si / sinon / fin`.
+2. **check_brackets** : vérifie les `[ ]`, les `si / sinon / fin` et les `tantque / fin`.
 3. **lower** : transforme les jetons en un texte interne simplifié.
 4. **compile_to_ir** : produit une liste d'opérations (l'IR) en fusionnant ce qui peut l'être.
 5. **optimize_loops** : remplace les boucles simples par des opérations directes.
@@ -484,11 +531,10 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions.
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`.
 
 À venir :
 
-- boucle `tantque a < b` sur le modèle de `si`
 - mots réutilisables, à la Forth (`: nom ... ;`)
 - nombres plus grands que 8 bits, tableaux, accès mémoire par adresse
 - opérations sur les bits

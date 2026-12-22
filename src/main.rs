@@ -51,6 +51,7 @@ enum Tok {
     Copy(usize, usize),  // age -> copie  (case source, case destination)
     Calc(usize, char, Rhs, usize), // a + b -> total  (source, opération, opérande, destination)
     If(usize, char, Rhs), // si a < b   (variable, comparaison, opérande)
+    While(usize, char, Rhs), // tantque a < b   (variable, comparaison, opérande)
     Else,                 // sinon
     End,                  // fin
 }
@@ -83,6 +84,7 @@ enum OpKind {
     Copy,
     Calc,
     If,
+    While,
     Else,
     EndIf,
 }
@@ -330,6 +332,64 @@ fn read_operand(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> 
     Operand::Value(parse_term(chars, j, line, false, consts))
 }
 
+/// Lit une condition après "si" ou "tantque" : variable, comparaison, opérande.
+/// Renvoie (case de la variable, code de la comparaison, opérande).
+fn read_condition(chars: &[char], j: &mut usize, line: usize, consts: &Consts, keyword: &str) -> (usize, char, Rhs) {
+    skip_spaces(chars, j);
+
+    // 1. une variable
+    let name_start = *j;
+    while *j < chars.len() && (chars[*j].is_alphanumeric() || chars[*j] == '_') {
+        *j += 1;
+    }
+    let first: String = chars[name_start..*j].iter().collect();
+    let src = match consts.get(&first) {
+        Some((Name::Var(a), _)) => *a,
+        Some(_) => lex_error(
+            line,
+            &format!("'{}' est une constante : après '{}', écrivez d'abord une variable", first, keyword),
+        ),
+        None if first.is_empty() || first.starts_with(|c: char| c.is_ascii_digit()) => lex_error(
+            line,
+            &format!("variable attendue après '{}' (exemple : {} a < b)", keyword, keyword),
+        ),
+        None => lex_error(line, &format!("variable inconnue : '{}'", first)),
+    };
+
+    // 2. une comparaison : == != <= >= < >
+    skip_spaces(chars, j);
+    let two: String = chars[*j..(*j + 2).min(chars.len())].iter().collect();
+    let (cmp, len) = if two == "==" {
+        ('e', 2)
+    } else if two == "!=" {
+        ('n', 2)
+    } else if two == "<=" {
+        ('L', 2)
+    } else if two == ">=" {
+        ('G', 2)
+    } else if *j < chars.len() && chars[*j] == '<' {
+        ('l', 1)
+    } else if *j < chars.len() && chars[*j] == '>' {
+        ('g', 1)
+    } else {
+        lex_error(line, "comparaison attendue après la variable : ==, !=, <, >, <= ou >=")
+    };
+    *j += len;
+
+    // 3. une variable ou un nombre
+    skip_spaces(chars, j);
+    let rhs = match read_operand(chars, j, line, consts) {
+        Operand::Cell(a) => Rhs::Cell(a),
+        Operand::Value(v) => {
+            if !(0..=255).contains(&v) {
+                lex_error(line, "la valeur comparée doit être comprise entre 0 et 255");
+            }
+            Rhs::Num(v as u8)
+        }
+    };
+    (src, cmp, rhs)
+}
+
 /// Lit le nom de la variable de destination (après "->") et renvoie sa case.
 fn read_dest(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> usize {
     skip_spaces(chars, j);
@@ -523,7 +583,7 @@ fn lex(src: &str) -> Vec<Token> {
                     i += 1;
                 }
                 let name: String = chars[name_start..i].iter().collect();
-                if ["C", "P", "V", "si", "sinon", "fin"].contains(&name.as_str()) {
+                if ["C", "P", "V", "si", "sinon", "tantque", "fin"].contains(&name.as_str()) {
                     lex_error(line, &format!("'{}' est un nom réservé", name));
                 }
                 if let Some(&(_, prev)) = consts.get(&name) {
@@ -606,60 +666,11 @@ fn lex(src: &str) -> Vec<Token> {
                 tokens.push(Token { tok: Tok::End, line });
                 continue;
             }
-            if word == "si" {
+            if word == "si" || word == "tantque" {
                 let mut j = i;
-                skip_spaces(&chars, &mut j);
-
-                // 1. une variable
-                let name_start = j;
-                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
-                    j += 1;
-                }
-                let first: String = chars[name_start..j].iter().collect();
-                let src = match consts.get(&first) {
-                    Some((Name::Var(a), _)) => *a,
-                    Some(_) => lex_error(
-                        line,
-                        &format!("'{}' est une constante : après 'si', écrivez d'abord une variable", first),
-                    ),
-                    None if first.is_empty() || first.starts_with(|c: char| c.is_ascii_digit()) => {
-                        lex_error(line, "variable attendue après 'si' (exemple : si a < b)")
-                    }
-                    None => lex_error(line, &format!("variable inconnue : '{}'", first)),
-                };
-
-                // 2. une comparaison : == != <= >= < >
-                skip_spaces(&chars, &mut j);
-                let two: String = chars[j..(j + 2).min(chars.len())].iter().collect();
-                let (cmp, len) = if two == "==" {
-                    ('e', 2)
-                } else if two == "!=" {
-                    ('n', 2)
-                } else if two == "<=" {
-                    ('L', 2)
-                } else if two == ">=" {
-                    ('G', 2)
-                } else if j < chars.len() && chars[j] == '<' {
-                    ('l', 1)
-                } else if j < chars.len() && chars[j] == '>' {
-                    ('g', 1)
-                } else {
-                    lex_error(line, "comparaison attendue après la variable : ==, !=, <, >, <= ou >=")
-                };
-                j += len;
-
-                // 3. une variable ou un nombre
-                skip_spaces(&chars, &mut j);
-                let rhs = match read_operand(&chars, &mut j, line, &consts) {
-                    Operand::Cell(a) => Rhs::Cell(a),
-                    Operand::Value(v) => {
-                        if !(0..=255).contains(&v) {
-                            lex_error(line, "la valeur comparée doit être comprise entre 0 et 255");
-                        }
-                        Rhs::Num(v as u8)
-                    }
-                };
-                tokens.push(Token { tok: Tok::If(src, cmp, rhs), line });
+                let (src, cmp, rhs) = read_condition(&chars, &mut j, line, &consts, &word);
+                let tok = if word == "si" { Tok::If(src, cmp, rhs) } else { Tok::While(src, cmp, rhs) };
+                tokens.push(Token { tok, line });
                 i = j;
                 continue;
             }
@@ -747,7 +758,7 @@ fn lex(src: &str) -> Vec<Token> {
 
 fn check_brackets(tokens: &[Token]) {
     // pile des blocs ouverts : (genre, ligne, 'sinon' déjà vu ?)
-    // genre : '[' pour une boucle, 's' pour un "si"
+    // genre : '[' boucle crochets, 's' un "si", 't' un "tantque"
     let mut stack: Vec<(char, usize, bool)> = Vec::new();
     for t in tokens {
         match &t.tok {
@@ -761,9 +772,14 @@ fn check_brackets(tokens: &[Token]) {
                     eprintln!("Erreur ligne {} : ']' alors que le 'si' de la ligne {} n'est pas fermé (il manque 'fin')", t.line, l);
                     exit(1);
                 }
+                Some(('t', l, _)) => {
+                    eprintln!("Erreur ligne {} : ']' alors que le 'tantque' de la ligne {} n'est pas fermé (il manque 'fin')", t.line, l);
+                    exit(1);
+                }
                 Some(_) => {}
             },
             Tok::If(..) => stack.push(('s', t.line, false)),
+            Tok::While(..) => stack.push(('t', t.line, false)),
             Tok::Else => match stack.last_mut() {
                 Some(('s', l, seen)) => {
                     if *seen {
@@ -772,19 +788,23 @@ fn check_brackets(tokens: &[Token]) {
                     }
                     *seen = true;
                 }
+                Some(('t', l, _)) => {
+                    eprintln!("Erreur ligne {} : 'sinon' dans le 'tantque' de la ligne {} : 'sinon' n'existe que pour 'si'", t.line, l);
+                    exit(1);
+                }
                 _ => {
                     eprintln!("Erreur ligne {} : 'sinon' sans 'si'", t.line);
                     exit(1);
                 }
             },
             Tok::End => match stack.pop() {
-                Some(('s', _, _)) => {}
+                Some(('s', _, _)) | Some(('t', _, _)) => {}
                 Some(('[', l, _)) => {
                     eprintln!("Erreur ligne {} : 'fin' alors que la boucle '[' de la ligne {} n'est pas fermée", t.line, l);
                     exit(1);
                 }
                 _ => {
-                    eprintln!("Erreur ligne {} : 'fin' sans 'si'", t.line);
+                    eprintln!("Erreur ligne {} : 'fin' sans 'si' ni 'tantque'", t.line);
                     exit(1);
                 }
             },
@@ -792,11 +812,13 @@ fn check_brackets(tokens: &[Token]) {
         }
     }
     if let Some((kind, line, _)) = stack.last() {
-        if *kind == 's' {
-            eprintln!("Erreur : le 'si' de la ligne {} n'est jamais fermé (il manque 'fin')", line);
-        } else {
-            let n = stack.iter().filter(|(k, _, _)| *k == '[').count();
-            eprintln!("Erreur : {} '[' non fermé(s) (le dernier à la ligne {})", n, line);
+        match kind {
+            's' => eprintln!("Erreur : le 'si' de la ligne {} n'est jamais fermé (il manque 'fin')", line),
+            't' => eprintln!("Erreur : le 'tantque' de la ligne {} n'est jamais fermé (il manque 'fin')", line),
+            _ => {
+                let n = stack.iter().filter(|(k, _, _)| *k == '[').count();
+                eprintln!("Erreur : {} '[' non fermé(s) (le dernier à la ligne {})", n, line);
+            }
         }
         exit(1);
     }
@@ -857,6 +879,13 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
                     Rhs::Num(n) => ('n', *n as usize),
                 };
                 out.push_str(&format!("!{}:{}:{}{} ", src, cmp, kind, val));
+            }
+            Tok::While(src, cmp, rhs) => {
+                let (kind, val) = match rhs {
+                    Rhs::Cell(a) => ('c', *a),
+                    Rhs::Num(n) => ('n', *n as usize),
+                };
+                out.push_str(&format!("%{}:{}:{}{} ", src, cmp, kind, val));
             }
             Tok::Else => out.push_str("| "),
             Tok::End => out.push_str("; "),
@@ -1016,8 +1045,8 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                 continue;
             }
 
-            '!' => {
-                // !src:cmp:<c|n>valeur  → début d'un "si"
+            '!' | '%' => {
+                // !src:cmp:<c|n>valeur  → début d'un "si"   (% : début d'un "tantque")
                 let end = bytes[i..].iter().position(|&b| b == b' ').map(|k| i + k).unwrap_or(bytes.len());
                 let body = std::str::from_utf8(&bytes[i + 1..end]).unwrap();
                 let f: Vec<&str> = body.split(':').collect();
@@ -1032,7 +1061,7 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                     rhs,
                 });
                 let index = (p.conds.len() - 1) as i32;
-                p.emit(OpKind::If, index);
+                p.emit(if c == '!' { OpKind::If } else { OpKind::While }, index);
                 i = end;
                 continue;
             }
@@ -1325,6 +1354,22 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
                     _ => ">=",
                 };
                 writeln!(out, "    if tape[{}] {} {} {{", c.src, sym, rhs)?;
+            }
+            OpKind::While => {
+                let c = p.conds[op.arg as usize];
+                let rhs = match c.rhs {
+                    Rhs::Cell(a) => format!("tape[{}]", a),
+                    Rhs::Num(n) => format!("{}u8", n),
+                };
+                let sym = match c.cmp {
+                    'e' => "==",
+                    'n' => "!=",
+                    'l' => "<",
+                    'g' => ">",
+                    'L' => "<=",
+                    _ => ">=",
+                };
+                writeln!(out, "    while tape[{}] {} {} {{", c.src, sym, rhs)?;
             }
             OpKind::Else => {
                 writeln!(out, "    }} else {{")?;
