@@ -21,7 +21,7 @@ Tout programme Brainfuck classique fonctionne tel quel.
 9. [Grands nombres](#grands-nombres)
 10. [Accès mémoire par adresse](#accès-mémoire-par-adresse)
 11. [Copier une variable](#copier-une-variable)
-12. [Calculs sur variables](#calculs-sur-variables)
+12. [Calculs sur variables](#calculs-sur-variables) (dont les [opérations sur les bits](#opérations-sur-les-bits))
 13. [Conditions](#conditions)
 14. [Boucles](#boucles)
 15. [La pile](#la-pile)
@@ -416,7 +416,7 @@ a + 5 -> a        // a devient 12
 | Partie | Ce qui est accepté |
 |---|---|
 | source (à gauche) | toujours une **variable** |
-| opération | `+` `-` `*` `/` `%` |
+| opération | `+` `-` `*` `/` `%` et les [opérations sur les bits](#opérations-sur-les-bits) `&` `\|` `^` `<<` `>>` |
 | opérande (à droite) | une variable, un nombre, une constante, un caractère `'A'`, ou un calcul entre parenthèses `(2*3)` |
 | destination (après `->`) | une **variable** déclarée (peut être la source elle-même) |
 
@@ -425,6 +425,45 @@ a + 5 -> a        // a devient 12
 - Diviser par un nombre connu qui vaut 0 donne une erreur de compilation. Diviser par une **variable** qui vaut 0 arrête le programme avec `Erreur d'exécution : division par zéro`.
 - Le pointeur ne bouge pas.
 - Il n'existe pas encore de forme `5 - a -> t` : commencez par une variable.
+
+### Opérations sur les bits
+
+Elles travaillent sur les bits des nombres (0 et 1 en binaire) et s'écrivent comme les autres calculs. Elles servent surtout aux **drapeaux** et au **matériel**.
+
+| Écriture | Nom | Effet |
+|---|---|---|
+| `a & b -> t` | ET | un bit vaut 1 s'il vaut 1 dans `a` **et** dans `b` |
+| `a \| b -> t` | OU | un bit vaut 1 s'il vaut 1 dans `a` **ou** dans `b` |
+| `a ^ b -> t` | OU exclusif | un bit vaut 1 s'il est différent dans `a` et `b` |
+| `a << n -> t` | décalage à gauche | décale les bits de `n` rangs vers la gauche (équivaut à multiplier par 2ⁿ) |
+| `a >> n -> t` | décalage à droite | décale les bits de `n` rangs vers la droite (équivaut à diviser par 2ⁿ) |
+
+```
+V: a = 12              // 1100 en binaire
+V: b = 10              // 1010
+V: r = 0
+a & b -> r             // 8   (1000)
+a | b -> r             // 14  (1110)
+a ^ b -> r             // 6   (0110)
+a ^ 255 -> r           // 243 : inverse tous les bits d'un octet
+a << 2 -> r            // 48
+a >> 2 -> r            // 3
+```
+
+Drapeaux, avec une constante pour le bit 3 :
+
+```
+V: f = 0
+V: t = 0
+C: bit3 = 8
+f | bit3 -> f          // allume le bit 3
+f & bit3 -> t          // t vaut 8 si le bit est allumé, 0 sinon
+f ^ bit3 -> f          // inverse le bit 3
+```
+
+- Le résultat est coupé à la largeur de la destination, comme pour les autres calculs.
+- Un décalage de **32 rangs ou plus** donne 0.
+- Il n'y a pas de « NON » seul : utilisez `a ^ 255` pour un octet, `a ^ 65535` pour une `V16:`, `a ^ 4294967295` pour une `V32:`.
 
 ---
 
@@ -856,10 +895,9 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion.
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits.
 
 À venir :
 
 - constantes et variables de texte (`C: chien = caniche`)
-- opérations sur les bits
 - génération de code sans bibliothèque standard, pour viser un petit système d'exploitation

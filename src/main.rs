@@ -71,7 +71,7 @@ struct Cond {
 #[derive(Clone, Copy, Debug)]
 struct Calc {
     src: VarRef,
-    op: char, // + - * / %
+    op: char, // + - * / % & | ^ et '<' ('<<') '>' ('>>')
     rhs: Rhs,
     dst: VarRef,
 }
@@ -1001,14 +1001,15 @@ fn lex(src: &str) -> Vec<Token> {
                     continue;
                 }
                 // a + b -> total   (a doit être une variable)
+                let is_shift = j + 1 < chars.len() && (chars[j] == '<' || chars[j] == '>') && chars[j + 1] == chars[j];
                 if j < chars.len()
-                    && "+-*/%".contains(chars[j])
+                    && ("+-*/%&|^".contains(chars[j]) || is_shift)
                     && !(chars[j] == '/' && j + 1 < chars.len() && chars[j + 1] == '/')
                 {
                     if let Some((Name::Var(src), _)) = consts.get(&word) {
                         let src = *src;
                         let op = chars[j];
-                        j += 1;
+                        j += if is_shift { 2 } else { 1 };
                         skip_spaces(&chars, &mut j);
 
                         // deuxième opérande : une variable, ou un nombre / une constante / un calcul
@@ -1231,6 +1232,11 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
                     '-' => 's',
                     '*' => 'm',
                     '/' => 'd',
+                    '&' => 'n',
+                    '|' => 'o',
+                    '^' => 'x',
+                    '<' => 'l',
+                    '>' => 'h',
                     _ => 'r',
                 };
                 let (kind, val) = match rhs {
@@ -1414,6 +1420,11 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                     "s" => '-',
                     "m" => '*',
                     "d" => '/',
+                    "n" => '&',
+                    "o" => '|',
+                    "x" => '^',
+                    "l" => '<',
+                    "h" => '>',
                     _ => '%',
                 };
                 let rhs = if f[2].starts_with('c') {
@@ -1648,7 +1659,9 @@ fn wr(v: VarRef, expr: &str) -> String {
 
 /// Un calcul sur des octets seulement s'écrit en Rust « simple » (u8), comme avant les grands nombres
 fn calc_is_byte(c: &Calc) -> bool {
-    c.src.w == 1
+    c.op != '<'
+        && c.op != '>'
+        && c.src.w == 1
         && c.dst.w == 1
         && match c.rhs {
             Rhs::Cell(v) => v.w == 1,
@@ -1815,6 +1828,7 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
                         '+' => writeln!(out, "    tape[{}] = tape[{}].wrapping_add({});", d, sr, rhs)?,
                         '-' => writeln!(out, "    tape[{}] = tape[{}].wrapping_sub({});", d, sr, rhs)?,
                         '*' => writeln!(out, "    tape[{}] = tape[{}].wrapping_mul({});", d, sr, rhs)?,
+                        '&' | '|' | '^' => writeln!(out, "    tape[{}] = tape[{}] {} {};", d, sr, c.op, rhs)?,
                         _ => {
                             // / et % : on refuse proprement la division par zéro à l'exécution
                             if let Rhs::Cell(_) = c.rhs {
@@ -1843,6 +1857,14 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
                                 _ => "wrapping_mul",
                             };
                             writeln!(out, "    {}", wr(c.dst, &format!("{}.{}({})", l, m, r)))?;
+                        }
+                        '&' | '|' | '^' => {
+                            writeln!(out, "    {}", wr(c.dst, &format!("{} {} {}", l, c.op, r)))?;
+                        }
+                        '<' | '>' => {
+                            // un décalage de 32 bits ou plus donne 0
+                            let m = if c.op == '<' { "checked_shl" } else { "checked_shr" };
+                            writeln!(out, "    {}", wr(c.dst, &format!("{}.{}({}).unwrap_or(0)", l, m, r)))?;
                         }
                         _ => {
                             if let Rhs::Cell(_) = c.rhs {
