@@ -24,15 +24,16 @@ Tout programme Brainfuck classique fonctionne tel quel.
 12. [Calculs sur variables](#calculs-sur-variables) (dont les [opérations sur les bits](#opérations-sur-les-bits))
 13. [Conditions](#conditions)
 14. [Boucles](#boucles)
-15. [La pile](#la-pile)
-16. [Fonctions](#fonctions)
-17. [Mots réservés](#mots-réservés)
-18. [Exemples complets](#exemples-complets)
-19. [Optimisations](#optimisations)
-20. [Messages d'erreur](#messages-derreur)
-21. [Pièges à éviter](#pièges-à-éviter)
-22. [Organisation du projet](#organisation-du-projet)
-23. [Feuille de route](#feuille-de-route)
+15. [Textes](#textes)
+16. [La pile](#la-pile)
+17. [Fonctions](#fonctions)
+18. [Mots réservés](#mots-réservés)
+19. [Exemples complets](#exemples-complets)
+20. [Optimisations](#optimisations)
+21. [Messages d'erreur](#messages-derreur)
+22. [Pièges à éviter](#pièges-à-éviter)
+23. [Organisation du projet](#organisation-du-projet)
+24. [Feuille de route](#feuille-de-route)
 
 ---
 
@@ -161,6 +162,7 @@ Partout où un nombre est attendu, on peut écrire un calcul. Il est fait **par 
 | `#taille.` | affiche la valeur d'une constante |
 | `#age.` | affiche la **valeur actuelle** d'une variable, lue à l'exécution |
 | `#.` | affiche la valeur de la case courante en chiffres |
+| `$nom.` | affiche un texte, constante ou variable (voir [Textes](#textes)) |
 
 Le point simple `.` continue d'afficher un caractère. Pour comparer :
 
@@ -192,7 +194,7 @@ C: double = taille*2
 ```
 
 - Se déclare avec `C: nom = valeur`. La valeur peut être un calcul, ou une autre constante. Les espaces sont libres : `C:nom=valeur` et `C: nom = valeur` sont équivalents.
-- Une constante est un **nombre** : les constantes de texte n'existent pas encore (`C: chien = caniche` donne une erreur).
+- Une constante peut aussi être un **texte** : `C: chien = caniche` (voir [Textes](#textes)).
 - S'utilise partout où un nombre est attendu : `taille+` ajoute 40, `taille=` met 40 dans la case.
 - Un nom ne peut être défini qu'une fois (constantes et variables partagent les mêmes noms).
 - Un nom commence par une lettre ou `_`, puis lettres, chiffres ou `_`.
@@ -424,7 +426,7 @@ a + 5 -> a        // a devient 12
 - Les variables de largeurs différentes se mélangent : le calcul se fait sur les valeurs complètes.
 - Diviser par un nombre connu qui vaut 0 donne une erreur de compilation. Diviser par une **variable** qui vaut 0 arrête le programme avec `Erreur d'exécution : division par zéro`.
 - Le pointeur ne bouge pas.
-- Il n'existe pas encore de forme `5 - a -> t` : commencez par une variable.
+- Un calcul commence toujours par une variable : `5 - a -> t` donne une erreur. Écrivez `5 -> t`, puis `t - a -> t`.
 
 ### Opérations sur les bits
 
@@ -555,6 +557,93 @@ V: n = 5
 Les calculs, les copies, les conditions et les affichages ne déplacent pas le pointeur. Il est donc toujours sur la bonne case quand la boucle teste.
 
 `tantque` est plus pratique dès qu'on compare deux valeurs. `[ ]` reste utile pour le Brainfuck pur et pour tester « la case est-elle à 0 ? ».
+
+---
+
+## Textes
+
+### Constantes de texte
+
+```
+C: chien = caniche
+C: phrase = "un petit chat"
+$chien. "\n".                      // caniche
+$phrase. "\n".                     // un petit chat
+```
+
+Un seul mot s'écrit avec ou sans guillemets. **Plusieurs mots demandent des guillemets.** Attention : sans guillemets, si le mot est le nom d'une constante qui existe déjà, c'est la valeur de cette constante qui est prise.
+
+### Variables de texte
+
+`T20:` déclare un texte modifiable de **20 caractères maximum**. Vous choisissez le nombre.
+
+```
+T20: nom = "David"
+T20: autre = ""
+T: ville = Paris                   // sans nombre : juste la place du texte de départ (5)
+$nom. " habite ". $ville. "\n".    // David habite Paris
+"Bob" -> nom
+nom -> autre
+$autre. "\n".                      // Bob
+```
+
+| Écriture | Effet |
+|---|---|
+| `$nom.` | affiche le texte |
+| `@nom` | lit une ligne au clavier et la range dans `nom` (sans point) |
+| `"Bob" -> nom`, `chien -> nom` | met un texte dans `nom` |
+| `nom -> autre` | copie un texte (`a -> b -> c` fonctionne aussi) |
+| `prenom + " " + nom -> phrase` | colle des textes bout à bout |
+| `si nom == "Bob"` | compare deux textes, avec `si` ou `tantque` |
+| `P -> nom` | place le pointeur sur le premier caractère |
+| `&nom -> a` | met dans `a` l'adresse du premier caractère |
+
+- **Un texte trop long est coupé** à la place réservée. Si le texte est connu à la compilation, c'est une erreur.
+- `nom` occupe une case de plus que sa taille, pour le 0 qui marque la fin du texte.
+- **Une lettre accentuée prend 2 cases** : `"été"` en demande 5.
+- Les comparaisons sont `==` `!=` `<` `>` `<=` `>=`. `<` et `>` suivent l'ordre alphabétique, mais les majuscules passent avant les minuscules et les accents après `z`.
+- La variable s'écrit à gauche : `si nom == "Bob"`.
+- Un texte et un nombre ne se mélangent pas : ni calcul, ni comparaison, ni pile.
+
+### Lire et comparer
+
+```
+T20: nom = ""
+T40: message = ""
+"Votre nom ? ".
+@nom
+si nom == "David"
+  "Bonjour chef !" -> message
+sinon
+  "Bonjour " + nom + " !" -> message
+fin
+$message. "\n".
+```
+
+### Parcourir un texte lettre par lettre
+
+`&mot -> a` donne l'adresse du texte, puis `[a] -> c` lit chaque caractère. Ce programme passe un mot en majuscules et compte ses lettres :
+
+```
+T20: mot = "bonjour"
+V16: a = 0
+V: c = 0
+V: n = 0
+&mot -> a
+[a] -> c
+tantque c != 0
+  si c >= 'a'
+    c - 32 -> c
+    c -> [a]
+  fin
+  n + 1 -> n
+  a + 1 -> a
+  [a] -> c
+fin
+$mot. " ". #n. "\n".               // BONJOUR 7
+```
+
+`&` fonctionne aussi avec les variables de nombres. Utilisez une `V16:` pour recevoir l'adresse.
 
 ---
 
@@ -711,6 +800,7 @@ somme_jusqua_n
 | `C` | déclarer une constante (`C: nom = valeur`) |
 | `V`, `V8`, `V16`, `V32` | déclarer une variable de 1, 1, 2 ou 4 cases (`V16: nom = valeur`) |
 | `P` | placer le pointeur (`P -> ...`) |
+| `T` | déclarer une variable de texte (`T20: nom = "texte"`) |
 | `F` | définir une fonction (`F: nom ... :F`) |
 | `si`, `sinon`, `tantque`, `fin` | conditions et boucles |
 | `pile` | la pile (`x -> pile`, `pile -> x`) |
@@ -844,6 +934,13 @@ Les erreurs indiquent la ligne du problème.
 | `une écriture en mémoire termine la chaîne de flèches` | une flèche après `x -> [adr]` |
 | `variable inconnue : 'zz'` | `[zz] -> x` avec `zz` non déclarée |
 | `un calcul s'écrit avec une seule flèche : 'a + b -> total'` | `a + b -> c -> d` (utilisez ensuite `c -> d` sur une autre ligne) |
+| `un calcul commence par une variable` | `5 - a -> t` |
+| `'x' est un texte : il faut un nombre ici` | un texte dans un calcul ou une variable de nombre |
+| `'x' est une variable de texte : on ne peut y mettre qu'un texte` | `5 -> nom` |
+| `texte trop long pour 'x'` | le texte ne tient pas dans la place réservée |
+| `un texte de plusieurs mots s'écrit entre guillemets` | `C: x = petit chat` |
+| `indiquez combien de caractères réserver` | `T: nom = ""` : écrivez `T20: nom = ""` |
+| `nom inconnu : 'x' (pour un texte, mettez des guillemets...)` | `Bob -> nom` au lieu de `"Bob" -> nom` |
 | `chaîne non fermée (il manque le guillemet final)` | guillemet oublié |
 | `caractère non fermé (il manque l'apostrophe finale)` | apostrophe oubliée |
 | `séquence d'échappement inconnue : \x` | un `\` suivi d'un caractère inconnu |
@@ -856,6 +953,7 @@ Les erreurs indiquent la ligne du problème.
 - **`10=.` écrase la case courante.** Pour un retour à la ligne sans toucher à la mémoire, écrivez `"\n".`
 - **Le point final d'un texte est obligatoire** : `"Bonjour"` sans `.` n'affiche rien.
 - **`#.` n'est plus un point simple** : `#.` affiche en chiffres la case courante, `.` affiche un caractère.
+- **Une variable de texte occupe beaucoup de cases** : `T100:` en prend 101. Si vous rangez aussi un tableau à une adresse fixe (`100 -> a`), vérifiez qu'il est plus loin que vos variables.
 - **Les variables sont des cases voisines.** `$` affiche jusqu'à la première case à 0 : si deux variables se suivent, elles seront lues comme un même texte. Placez une variable à 0 pour marquer la fin.
 - **Les déplacements `<` et `>` peuvent quitter une variable.** Revenez avec `P -> nom`.
 - **Une case ne dépasse pas 255, une variable `V16:` ne dépasse pas 65 535**, etc. Les résultats sont coupés à la largeur de la destination, sans erreur : `V: x = 200` puis `x + 100 -> x` donne 44.
@@ -895,9 +993,8 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits.
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte.
 
 À venir :
 
-- constantes et variables de texte (`C: chien = caniche`)
 - génération de code sans bibliothèque standard, pour viser un petit système d'exploitation

@@ -44,8 +44,35 @@ struct MemOp {
     value: u32,  // le nombre écrit (pour 'N')
 }
 
+/// Une variable de texte : sa première case et le nombre maximum d'octets du texte.
+/// Elle occupe cap + 1 cases : le texte, puis un 0 qui marque la fin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StrRef {
+    addr: usize,
+    cap: usize,
+}
+
+/// Un morceau de texte : connu à la compilation, ou contenu dans une variable de texte
+#[derive(Debug, Clone, PartialEq)]
+enum Part {
+    Lit(String),
+    Var(StrRef),
+}
+
+/// Une opération sur les textes
+#[derive(Debug, Clone, PartialEq)]
+enum TextOp {
+    Set(Vec<Part>, StrRef),    // "Bob" -> nom   a + b -> nom  (morceaux mis bout à bout, destination)
+    Print(StrRef),             // $nom.
+    Read(StrRef),              // @nom
+    If(StrRef, char, Part),    // si nom == "Bob"
+    While(StrRef, char, Part), // tantque nom != "fin"
+}
+
 enum Name {
     Const(i64),   // constante : une valeur connue à la compilation
+    Text(String), // constante de texte
+    Str(StrRef),  // variable de texte
     Var(VarRef),  // variable : sa case et sa largeur
     Func(usize),  // fonction : son numéro
 }
@@ -96,6 +123,7 @@ enum Tok {
     Calc(VarRef, char, Rhs, VarRef), // a + b -> total  (source, opération, opérande, destination)
     If(VarRef, char, Rhs), // si a < b   (variable, comparaison, opérande)
     While(VarRef, char, Rhs), // tantque a < b   (variable, comparaison, opérande)
+    Text(TextOp),         // opération sur les textes
     Else,                 // sinon
     End,                  // fin
     FnStart(usize),       // F: nom   (début de la définition de la fonction n°)
@@ -132,6 +160,7 @@ enum OpKind {
     Calc,
     SetVar,
     Mem,
+    Text,
     If,
     While,
     Else,
@@ -155,11 +184,12 @@ struct Program {
     calcs: Vec<Calc>,
     conds: Vec<Cond>,
     mems: Vec<MemOp>,
+    texts: Vec<TextOp>,
 }
 
 impl Program {
     fn new() -> Self {
-        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new(), mems: Vec::new() }
+        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new(), mems: Vec::new(), texts: Vec::new() }
     }
 
     fn emit(&mut self, kind: OpKind, arg: i32) {
@@ -291,8 +321,14 @@ fn parse_factor(chars: &[char], i: &mut usize, line: usize, consts: &Consts) -> 
                 line,
                 &format!("'{}' est une fonction : elle s'appelle par son nom, elle n'a pas de valeur", name),
             ),
+            Some((Name::Text(_), _)) | Some((Name::Str(_), _)) => {
+                lex_error(line, &format!("'{}' est un texte : il faut un nombre ici", name))
+            }
             None => lex_error(line, &format!("constante inconnue : '{}'", name)),
         };
+    }
+    if chars[*i] == '"' {
+        lex_error(line, "il faut un nombre ici, pas un texte entre guillemets");
     }
     lex_error(line, "nombre attendu")
 }
@@ -390,6 +426,218 @@ fn read_operand(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> 
     Operand::Value(parse_term(chars, j, line, false, consts))
 }
 
+/// Lit un nom à la position j (sans avancer) : renvoie le nom et la position juste après
+fn peek_name(chars: &[char], j: usize) -> Option<(String, usize)> {
+    if j >= chars.len() || !(chars[j].is_alphabetic() || chars[j] == '_') {
+        return None;
+    }
+    let mut k = j;
+    while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+        k += 1;
+    }
+    Some((chars[j..k].iter().collect(), k))
+}
+
+/// Lit un texte entre guillemets (j pointe sur le premier) et place j après le dernier
+fn read_string(chars: &[char], j: &mut usize, line: usize) -> String {
+    let mut text = String::new();
+    *j += 1;
+    loop {
+        if *j >= chars.len() || chars[*j] == '\n' {
+            lex_error(line, "chaîne non fermée (il manque le guillemet final)");
+        }
+        let ch = chars[*j];
+        if ch == '"' {
+            break;
+        }
+        if ch == '\\' {
+            *j += 1;
+            if *j >= chars.len() {
+                lex_error(line, "séquence d'échappement incomplète");
+            }
+            text.push((escape_value(chars[*j], line) as u8) as char);
+        } else {
+            text.push(ch);
+        }
+        *j += 1;
+    }
+    *j += 1; // on passe le guillemet fermant
+    text
+}
+
+/// Lit un morceau de texte : "Bonjour", une constante de texte ou une variable de texte.
+/// Renvoie None (sans avancer) si ce n'est pas un texte.
+fn read_text_part(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Option<Part> {
+    if *j < chars.len() && chars[*j] == '"' {
+        return Some(Part::Lit(read_string(chars, j, line)));
+    }
+    let (name, end) = peek_name(chars, *j)?;
+    let part = match consts.get(&name) {
+        Some((Name::Text(t), _)) => Part::Lit(t.clone()),
+        Some((Name::Str(v), _)) => Part::Var(*v),
+        _ => return None,
+    };
+    *j = end;
+    Some(part)
+}
+
+/// Valeur d'une déclaration de texte : "deux mots", une constante de texte, ou un seul mot sans guillemets.
+/// Renvoie None (sans avancer) si la valeur n'est pas un texte.
+fn read_text_value(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Option<String> {
+    if *j < chars.len() && chars[*j] == '"' {
+        return Some(read_string(chars, j, line));
+    }
+    let (name, end) = peek_name(chars, *j)?;
+    match consts.get(&name) {
+        Some((Name::Text(t), _)) => {
+            *j = end;
+            return Some(t.clone());
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    // un mot inconnu : c'est un texte, sauf s'il est au milieu d'un calcul (k * 2)
+    let mut k = end;
+    skip_spaces(chars, &mut k);
+    let comment = k + 1 < chars.len() && chars[k] == '/' && chars[k + 1] == '/';
+    if k < chars.len() && "*/%+-".contains(chars[k]) && !comment {
+        return None;
+    }
+    // un deuxième mot derrière : il faut des guillemets (sauf si c'est une autre déclaration)
+    if let Some((next, next_end)) = peek_name(chars, k) {
+        if !(next_end < chars.len() && chars[next_end] == ':') {
+            lex_error(line, &format!("un texte de plusieurs mots s'écrit entre guillemets : \"{} {}\"", name, next));
+        }
+    }
+    *j = end;
+    Some(name)
+}
+
+/// Suite d'un texte : + autre + autre ... -> nom -> copie      (j pointe juste après le premier morceau)
+/// Renvoie faux (sans rien faire) s'il n'y a ni '+' suivi d'un texte, ni flèche.
+fn read_text_arrows(tokens: &mut Vec<Token>, chars: &[char], j: &mut usize, line: usize, consts: &Consts, first: Part) -> bool {
+    let mut parts = vec![first];
+    let mut k = *j;
+    loop {
+        let mut m = k;
+        skip_spaces(chars, &mut m);
+        if m >= chars.len() || chars[m] != '+' {
+            break;
+        }
+        m += 1;
+        skip_spaces(chars, &mut m);
+        match read_text_part(chars, &mut m, line, consts) {
+            Some(part) => parts.push(part),
+            None => {
+                if let Some((name, _)) = peek_name(chars, m) {
+                    let quoi = if consts.contains_key(&name) { "n'est pas un texte" } else { "est inconnu" };
+                    lex_error(line, &format!("'{}' {} : on ne peut coller ensemble que des textes", name, quoi));
+                }
+                return false;
+            }
+        }
+        k = m;
+    }
+    let mut arrow = match arrow_ahead(chars, k) {
+        Some(a) => a,
+        None => {
+            if parts.len() > 1 {
+                lex_error(line, "'->' attendu : écrivez par exemple 'prenom + nom -> phrase'");
+            }
+            return false;
+        }
+    };
+    loop {
+        let mut m = arrow + 2;
+        skip_spaces(chars, &mut m);
+        let (name, end) = match peek_name(chars, m) {
+            Some(x) => x,
+            None => lex_error(line, "nom d'une variable de texte attendu après '->'"),
+        };
+        let dst = match consts.get(&name) {
+            Some((Name::Str(v), _)) => *v,
+            Some((Name::Text(_), _)) => {
+                lex_error(line, &format!("'{}' est une constante : on ne peut écrire que dans une variable", name))
+            }
+            Some(_) => lex_error(
+                line,
+                &format!("'{}' n'est pas une variable de texte : un texte se range dans une variable déclarée avec T:", name),
+            ),
+            None if name == "pile" => lex_error(line, "la pile contient des nombres, pas des textes"),
+            None => lex_error(
+                line,
+                &format!("variable inconnue : '{}' (déclarez-la avec T20: {} = \"\")", name, name),
+            ),
+        };
+        check_text_fits(&parts, dst, &name, line);
+        tokens.push(Token { tok: Tok::Text(TextOp::Set(parts, dst)), line });
+        parts = vec![Part::Var(dst)];
+        k = end;
+        match arrow_ahead(chars, k) {
+            Some(a) => arrow = a,
+            None => break,
+        }
+    }
+    *j = k;
+    true
+}
+
+/// Les morceaux connus à la compilation doivent tenir dans la variable
+fn check_text_fits(parts: &[Part], dst: StrRef, name: &str, line: usize) {
+    let known: usize = parts.iter().map(|p| if let Part::Lit(t) = p { t.len() } else { 0 }).sum();
+    if known > dst.cap {
+        lex_error(
+            line,
+            &format!(
+                "texte trop long pour '{}' : {} cases nécessaires, {} réservées (une lettre accentuée prend 2 cases)",
+                name, known, dst.cap
+            ),
+        );
+    }
+}
+
+/// Condition sur des textes : nom == "Bob"   nom != autre   (et < > <= >= pour l'ordre alphabétique)
+/// Renvoie None si la condition ne commence pas par un texte.
+fn read_text_condition(chars: &[char], j: &mut usize, line: usize, consts: &Consts, keyword: &str) -> Option<(StrRef, char, Part)> {
+    let mut k = *j;
+    skip_spaces(chars, &mut k);
+    let src = match read_text_part(chars, &mut k, line, consts)? {
+        Part::Var(v) => v,
+        Part::Lit(_) => lex_error(line, &format!("après '{}', écrivez d'abord une variable (exemple : {} nom == \"Bob\")", keyword, keyword)),
+    };
+    let cmp = read_comparison(chars, &mut k, line);
+    skip_spaces(chars, &mut k);
+    let rhs = match read_text_part(chars, &mut k, line, consts) {
+        Some(part) => part,
+        None => lex_error(line, "un texte se compare à un autre texte : \"Bob\", une constante ou une variable de texte"),
+    };
+    *j = k;
+    Some((src, cmp, rhs))
+}
+
+/// Lit une comparaison : == != <= >= < >   et renvoie son code
+fn read_comparison(chars: &[char], j: &mut usize, line: usize) -> char {
+    skip_spaces(chars, j);
+    let two: String = chars[*j..(*j + 2).min(chars.len())].iter().collect();
+    let (cmp, len) = if two == "==" {
+        ('e', 2)
+    } else if two == "!=" {
+        ('n', 2)
+    } else if two == "<=" {
+        ('L', 2)
+    } else if two == ">=" {
+        ('G', 2)
+    } else if *j < chars.len() && chars[*j] == '<' {
+        ('l', 1)
+    } else if *j < chars.len() && chars[*j] == '>' {
+        ('g', 1)
+    } else {
+        lex_error(line, "comparaison attendue après la variable : ==, !=, <, >, <= ou >=")
+    };
+    *j += len;
+    cmp
+}
+
 /// Lit une condition après "si" ou "tantque" : variable, comparaison, opérande.
 /// Renvoie (case de la variable, code de la comparaison, opérande).
 fn read_condition(chars: &[char], j: &mut usize, line: usize, consts: &Consts, keyword: &str) -> (VarRef, char, Rhs) {
@@ -419,24 +667,7 @@ fn read_condition(chars: &[char], j: &mut usize, line: usize, consts: &Consts, k
     };
 
     // 2. une comparaison : == != <= >= < >
-    skip_spaces(chars, j);
-    let two: String = chars[*j..(*j + 2).min(chars.len())].iter().collect();
-    let (cmp, len) = if two == "==" {
-        ('e', 2)
-    } else if two == "!=" {
-        ('n', 2)
-    } else if two == "<=" {
-        ('L', 2)
-    } else if two == ">=" {
-        ('G', 2)
-    } else if *j < chars.len() && chars[*j] == '<' {
-        ('l', 1)
-    } else if *j < chars.len() && chars[*j] == '>' {
-        ('g', 1)
-    } else {
-        lex_error(line, "comparaison attendue après la variable : ==, !=, <, >, <= ou >=")
-    };
-    *j += len;
+    let cmp = read_comparison(chars, j, line);
 
     // 3. une variable ou un nombre
     skip_spaces(chars, j);
@@ -472,6 +703,10 @@ fn read_dest(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Var
             line,
             &format!("'{}' est une fonction : on ne peut écrire que dans une variable", name),
         ),
+        Some((Name::Str(_), _)) => lex_error(
+            line,
+            &format!("'{}' est une variable de texte : on ne peut y mettre qu'un texte", name),
+        ),
         Some(_) => lex_error(
             line,
             &format!("'{}' est une constante : on ne peut écrire que dans une variable", name),
@@ -501,6 +736,10 @@ fn read_bracket_addr(chars: &[char], j: &mut usize, line: usize, consts: &Consts
         match consts.get(&name) {
             Some((Name::Var(v), _)) => addr = Addr::Var(*v),
             Some((Name::Const(c), _)) => addr = Addr::Const(c.rem_euclid(TAPE_SIZE as i64) as u32),
+            Some((Name::Str(_), _)) | Some((Name::Text(_), _)) => lex_error(
+                line,
+                &format!("'{}' est un texte : l'adresse entre crochets doit être un nombre (prenez l'adresse d'un texte avec '&{} -> a')", name, name),
+            ),
             _ => {
                 // [zz] -> ... avec zz inconnu : c'est sûrement une faute de frappe
                 let mut m = k;
@@ -674,40 +913,91 @@ fn lex(src: &str) -> Vec<Token> {
                 i = assign_value(&mut tokens, &chars, k, line, &consts, n.rem_euclid(1i64 << 32) as u32);
                 continue;
             }
+            // 5 - a -> t : un calcul commence toujours par une variable
+            if i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+                let mut k = i;
+                skip_spaces(&chars, &mut k);
+                let double = k + 1 < chars.len() && (chars[k] == '<' || chars[k] == '>') && chars[k + 1] == chars[k];
+                if k < chars.len() && ("+-*/%&|^".contains(chars[k]) || double) {
+                    k += if double { 2 } else { 1 };
+                    skip_spaces(&chars, &mut k);
+                    if let Some((name, end)) = peek_name(&chars, k) {
+                        if matches!(consts.get(&name), Some((Name::Var(_), _))) && arrow_ahead(&chars, end).is_some() {
+                            lex_error(line, "un calcul commence par une variable : mettez d'abord le nombre dedans (5 -> t, puis t - a -> t)");
+                        }
+                    }
+                }
+            }
             finish_number(&mut tokens, &chars, &mut i, n, line);
             continue;
         }
 
         // Texte : "Bonjour\n".
         if c == '"' {
-            let mut text = String::new();
-            let mut j = i + 1;
-            loop {
-                if j >= chars.len() || chars[j] == '\n' {
-                    lex_error(line, "chaîne non fermée (il manque le guillemet final)");
-                }
-                let ch = chars[j];
-                if ch == '"' {
-                    break;
-                }
-                if ch == '\\' {
-                    j += 1;
-                    if j >= chars.len() {
-                        lex_error(line, "séquence d'échappement incomplète");
-                    }
-                    text.push((escape_value(chars[j], line) as u8) as char);
-                } else {
-                    text.push(ch);
-                }
-                j += 1;
-            }
-            j += 1; // on passe le guillemet fermant
+            let mut j = i;
+            let text = read_string(&chars, &mut j, line);
             if j < chars.len() && chars[j] == '.' {
                 tokens.push(Token { tok: Tok::Print(text), line });
                 j += 1;
+            } else {
+                // "Bob" -> nom    "Bonjour " + nom -> phrase
+                read_text_arrows(&mut tokens, &chars, &mut j, line, &consts, Part::Lit(text));
             }
             i = j;
             continue;
+        }
+
+        // $nom. affiche un texte    @nom lit une ligne au clavier    (sinon : les instructions $ et @ ordinaires)
+        if c == '$' || c == '@' {
+            if let Some((name, end)) = peek_name(&chars, i + 1) {
+                let dot = end < chars.len() && chars[end] == '.';
+                let op = match consts.get(&name) {
+                    Some((Name::Text(_), _)) if c == '@' => {
+                        lex_error(line, &format!("'{}' est une constante : on ne peut écrire que dans une variable", name))
+                    }
+                    Some((Name::Text(t), _)) => Some(Tok::Print(t.clone())),
+                    Some((Name::Str(v), _)) if c == '@' => Some(Tok::Text(TextOp::Read(*v))),
+                    Some((Name::Str(v), _)) => Some(Tok::Text(TextOp::Print(*v))),
+                    _ => None,
+                };
+                if let Some(tok) = op {
+                    if c == '$' && !dot {
+                        lex_error(line, &format!("écrivez '${}.' (avec le point) pour afficher ce texte", name));
+                    }
+                    if c == '@' && dot {
+                        lex_error(line, &format!("écrivez '@{}' (sans point) pour lire un texte au clavier", name));
+                    }
+                    tokens.push(Token { tok, line });
+                    i = if c == '$' { end + 1 } else { end };
+                    continue;
+                }
+            }
+        }
+
+        // &nom -> a : met dans a l'adresse de la variable nom (le numéro de sa première case)
+        if c == '&' {
+            if let Some((name, end)) = peek_name(&chars, i + 1) {
+                let addr = match consts.get(&name) {
+                    Some((Name::Var(v), _)) => Some(v.addr),
+                    Some((Name::Str(v), _)) => Some(v.addr),
+                    Some(_) => lex_error(line, &format!("'{}' n'est pas une variable : elle n'a pas d'adresse", name)),
+                    None => None,
+                };
+                if let Some(addr) = addr {
+                    let k = match arrow_ahead(&chars, end) {
+                        Some(k) => k,
+                        None => lex_error(line, &format!("'->' attendu : écrivez par exemple '&{} -> a'", name)),
+                    };
+                    let first = tokens.len();
+                    i = assign_value(&mut tokens, &chars, k, line, &consts, addr as u32);
+                    if let Tok::Assign(_, dst) = &tokens[first].tok {
+                        if dst.w == 1 && addr > 255 {
+                            lex_error(line, &format!("l'adresse de '{}' ({}) ne tient pas dans une variable V: : utilisez une V16:", name, addr));
+                        }
+                    }
+                    continue;
+                }
+            }
         }
 
         // :F ferme la définition d'une fonction
@@ -769,6 +1059,9 @@ fn lex(src: &str) -> Vec<Token> {
                         &format!("'{}' est une variable : écrivez '#{}.' pour afficher sa valeur", name, name),
                     );
                 }
+                if let Some((Name::Str(_), _)) | Some((Name::Text(_), _)) = consts.get(&name) {
+                    lex_error(line, &format!("'{}' est un texte : écrivez '${}.' pour l'afficher", name, name));
+                }
             }
 
             if j > start && j < chars.len() && chars[j] == '.' {
@@ -813,8 +1106,11 @@ fn lex(src: &str) -> Vec<Token> {
                 lex_error(line, &format!("'{}:' n'existe pas : les largeurs possibles sont V8:, V16: et V32:", word));
             }
 
-            // Définition : C: nom = valeur   V: nom = valeur   F: nom ... :F
-            if ["C", "V", "V8", "V16", "V32", "F"].contains(&word.as_str()) && i < chars.len() && chars[i] == ':' {
+            // T: ou T20: déclare une variable de texte (20 = nombre maximum de caractères)
+            let is_text_decl = word.starts_with('T') && word[1..].chars().all(|c| c.is_ascii_digit());
+
+            // Définition : C: nom = valeur   V: nom = valeur   T20: nom = "texte"   F: nom ... :F
+            if (["C", "V", "V8", "V16", "V32", "F"].contains(&word.as_str()) || is_text_decl) && i < chars.len() && chars[i] == ':' {
                 i += 1;
                 skip_spaces(&chars, &mut i);
                 if i >= chars.len() || !(chars[i].is_alphabetic() || chars[i] == '_') {
@@ -825,7 +1121,7 @@ fn lex(src: &str) -> Vec<Token> {
                     i += 1;
                 }
                 let name: String = chars[name_start..i].iter().collect();
-                if ["C", "P", "V", "V8", "V16", "V32", "F", "si", "sinon", "tantque", "fin", "pile"].contains(&name.as_str()) {
+                if ["C", "P", "V", "V8", "V16", "V32", "T", "F", "si", "sinon", "tantque", "fin", "pile"].contains(&name.as_str()) {
                     lex_error(line, &format!("'{}' est un nom réservé", name));
                 }
                 if let Some(&(_, prev)) = consts.get(&name) {
@@ -870,6 +1166,37 @@ fn lex(src: &str) -> Vec<Token> {
                 }
                 i += 1;
                 skip_spaces(&chars, &mut i);
+
+                // T20: nom = "David"    variable de texte
+                if is_text_decl {
+                    let text = match read_text_value(&chars, &mut i, line, &consts) {
+                        Some(t) => t,
+                        None => lex_error(line, &format!("texte attendu : {}: {} = \"...\"", word, name)),
+                    };
+                    let cap = if word == "T" { text.len() } else { word[1..].parse::<usize>().unwrap_or(usize::MAX) };
+                    if cap == 0 {
+                        lex_error(line, &format!("indiquez combien de caractères réserver, par exemple T20: {} = \"\"", name));
+                    }
+                    if cap >= TAPE_SIZE || next_var + cap + 1 > TAPE_SIZE {
+                        lex_error(line, "plus assez de place en mémoire pour cette variable de texte");
+                    }
+                    let var = StrRef { addr: next_var, cap };
+                    next_var += cap + 1; // + 1 pour le 0 final
+                    let parts = vec![Part::Lit(text)];
+                    check_text_fits(&parts, var, &name, line);
+                    consts.insert(name, (Name::Str(var), line));
+                    tokens.push(Token { tok: Tok::Goto(var.addr), line });
+                    tokens.push(Token { tok: Tok::Text(TextOp::Set(parts, var)), line });
+                    continue;
+                }
+                // C: chien = caniche    constante de texte
+                if word == "C" {
+                    if let Some(text) = read_text_value(&chars, &mut i, line, &consts) {
+                        consts.insert(name, (Name::Text(text), line));
+                        continue;
+                    }
+                }
+
                 let value = parse_term(&chars, &mut i, line, false, &consts);
 
                 if let Some(w) = var_w {
@@ -922,6 +1249,11 @@ fn lex(src: &str) -> Vec<Token> {
                                 i = k;
                                 continue;
                             }
+                            if let Some((Name::Str(v), _)) = consts.get(&name) {
+                                tokens.push(Token { tok: Tok::Goto(v.addr), line });
+                                i = k;
+                                continue;
+                            }
                         }
                         // sinon : nombre, calcul ou constante
                         let mut k = j;
@@ -947,6 +1279,12 @@ fn lex(src: &str) -> Vec<Token> {
             }
             if word == "si" || word == "tantque" {
                 let mut j = i;
+                if let Some((src, cmp, rhs)) = read_text_condition(&chars, &mut j, line, &consts, &word) {
+                    let op = if word == "si" { TextOp::If(src, cmp, rhs) } else { TextOp::While(src, cmp, rhs) };
+                    tokens.push(Token { tok: Tok::Text(op), line });
+                    i = j;
+                    continue;
+                }
                 let (src, cmp, rhs) = read_condition(&chars, &mut j, line, &consts, &word);
                 let tok = if word == "si" { Tok::If(src, cmp, rhs) } else { Tok::While(src, cmp, rhs) };
                 tokens.push(Token { tok, line });
@@ -976,6 +1314,34 @@ fn lex(src: &str) -> Vec<Token> {
             if let Some((Name::Func(f), _)) = consts.get(&word) {
                 tokens.push(Token { tok: Tok::Call(*f), line });
                 continue;
+            }
+
+            // Texte : nom -> copie    prenom + nom -> phrase
+            let mut j = start;
+            if let Some(part) = read_text_part(&chars, &mut j, line, &consts) {
+                if !read_text_arrows(&mut tokens, &chars, &mut j, line, &consts, part) {
+                    lex_error(line, &format!("'{}' est un texte : écrivez '${}.' pour l'afficher, ou '{} -> autre' pour le copier", word, word, word));
+                }
+                i = j;
+                continue;
+            }
+
+            // Nom inconnu devant une flèche vers une variable : c'est une faute de frappe, pas un commentaire
+            if !consts.contains_key(&word) {
+                if let Some(k) = arrow_ahead(&chars, i) {
+                    let mut m = k + 2;
+                    skip_spaces(&chars, &mut m);
+                    if let Some((dst, _)) = peek_name(&chars, m) {
+                        match consts.get(&dst) {
+                            Some((Name::Str(_), _)) => lex_error(
+                                line,
+                                &format!("nom inconnu : '{}' (pour un texte, mettez des guillemets : \"{}\" -> {})", word, word, dst),
+                            ),
+                            Some((Name::Var(_), _)) => lex_error(line, &format!("variable inconnue : '{}'", word)),
+                            _ => {}
+                        }
+                    }
+                }
             }
 
             // Nom connu : une constante s'utilise comme un nombre
@@ -1128,8 +1494,8 @@ fn check_brackets(tokens: &[Token]) {
                     exit(1);
                 }
             },
-            Tok::If(..) => stack.push(('s', t.line, false)),
-            Tok::While(..) => stack.push(('t', t.line, false)),
+            Tok::If(..) | Tok::Text(TextOp::If(..)) => stack.push(('s', t.line, false)),
+            Tok::While(..) | Tok::Text(TextOp::While(..)) => stack.push(('t', t.line, false)),
             Tok::Else => match stack.last_mut() {
                 Some(('s', l, seen)) => {
                     if *seen {
@@ -1191,9 +1557,10 @@ fn dec_addr(s: &str) -> Addr {
     }
 }
 
-fn lower(tokens: &[Token]) -> (String, Vec<String>) {
+fn lower(tokens: &[Token]) -> (String, Vec<String>, Vec<TextOp>) {
     let mut out = String::new();
     let mut texts: Vec<String> = Vec::new();
+    let mut text_ops: Vec<TextOp> = Vec::new();
     for t in tokens {
         match &t.tok {
             Tok::Instr(c) => out.push(*c),
@@ -1270,6 +1637,10 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
                 out.push_str(&idx.to_string());
                 out.push(' ');
             }
+            Tok::Text(op) => {
+                out.push_str(&format!("\"{} ", text_ops.len())); // numéro de l'opération
+                text_ops.push(op.clone());
+            }
             Tok::Else => out.push_str("| "),
             Tok::End => out.push_str("; "),
             Tok::Copy(src, dst) => {
@@ -1292,12 +1663,13 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>) {
             }
         }
     }
-    (out, texts)
+    (out, texts, text_ops)
 }
 /* ── Compilation vers IR optimisé ── */
-fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
+fn compile_to_ir(src: &str, texts: Vec<String>, text_ops: Vec<TextOp>) -> Program {
     let mut p = Program::new();
     p.numbers = texts;
+    p.texts = text_ops;
     let mut label = 0;
     let mut loop_stack = [0i32; MAX_NESTED_LOOPS];
     let mut depth = 0usize;
@@ -1465,15 +1837,20 @@ fn compile_to_ir(src: &str, texts: Vec<String>) -> Program {
                 continue;
             }
 
-            '(' | '*' => {
-                // (n  début de la fonction n     *n  appel de la fonction n
+            '(' | '*' | '"' => {
+                // (n  début de la fonction n     *n  appel de la fonction n     "n  opération de texte n
                 let mut j = i + 1;
                 let mut n: usize = 0;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
                     n = n.saturating_mul(10).saturating_add((bytes[j] - b'0') as usize);
                     j += 1;
                 }
-                p.emit(if c == '(' { OpKind::FnStart } else { OpKind::Call }, n as i32);
+                let kind = match c {
+                    '(' => OpKind::FnStart,
+                    '*' => OpKind::Call,
+                    _ => OpKind::Text,
+                };
+                p.emit(kind, n as i32);
                 i = j;
                 continue;
             }
@@ -1678,16 +2055,29 @@ fn cond_is_byte(c: &Cond) -> bool {
         }
 }
 
-/// La condition d'un "si" ou d'un "tantque", en Rust
-fn cond_rust(c: &Cond) -> String {
-    let sym = match c.cmp {
+/// Le symbole d'une comparaison
+fn cmp_sym(cmp: char) -> &'static str {
+    match cmp {
         'e' => "==",
         'n' => "!=",
         'l' => "<",
         'g' => ">",
         'L' => "<=",
         _ => ">=",
-    };
+    }
+}
+
+/// Un morceau de texte, en Rust : une expression de type &[u8]
+fn part_rust(part: &Part) -> String {
+    match part {
+        Part::Lit(t) => format!("&b\"{}\"[..]", t.as_bytes().escape_ascii()),
+        Part::Var(v) => format!("t_get(&tape[..], {}, {})", v.addr, v.cap),
+    }
+}
+
+/// La condition d'un "si" ou d'un "tantque", en Rust
+fn cond_rust(c: &Cond) -> String {
+    let sym = cmp_sym(c.cmp);
     if cond_is_byte(c) {
         let rhs = match c.rhs {
             Rhs::Cell(v) => format!("tape[{}]", v.addr),
@@ -1961,6 +2351,29 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
                 }
             }
 
+            OpKind::Text => match &p.texts[op.arg as usize] {
+                TextOp::Set(parts, dst) => {
+                    let list: Vec<String> = parts.iter().map(part_rust).collect();
+                    writeln!(out, "    {{ let t = [{}].concat(); t_set(&mut tape[..], {}, {}, &t); }}", list.join(", "), dst.addr, dst.cap)?;
+                }
+                TextOp::Print(v) => {
+                    writeln!(out, "    out.write_all({}).unwrap();", part_rust(&Part::Var(*v)))?;
+                }
+                TextOp::Read(v) => {
+                    writeln!(out, "    {{")?;
+                    writeln!(out, "        out.flush().unwrap();")?;
+                    writeln!(out, "        let mut line: Vec<u8> = Vec::new();")?;
+                    writeln!(out, "        stdin_lock.read_until(b'\\n', &mut line).unwrap_or(0);")?;
+                    writeln!(out, "        while matches!(line.last(), Some(b'\\n') | Some(b'\\r')) {{ line.pop(); }}")?;
+                    writeln!(out, "        t_set(&mut tape[..], {}, {}, &line);", v.addr, v.cap)?;
+                    writeln!(out, "    }}")?;
+                }
+                TextOp::If(src, cmp, rhs) | TextOp::While(src, cmp, rhs) => {
+                    let word = if let TextOp::If(..) = &p.texts[op.arg as usize] { "if" } else { "while" };
+                    writeln!(out, "    {} {} {} {} {{", word, part_rust(&Part::Var(*src)), cmp_sym(*cmp), part_rust(rhs))?;
+                }
+            },
+
             OpKind::SetVar => {
                 let dst = VarRef { addr: op.arg as usize, w: op.arg2 as u8 };
                 let value = op.arg3 as u32;
@@ -2006,12 +2419,36 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
    + la pile loop_stack), donc on peut les traduire directement en
    `while tape[ptr] != 0 { ... }` sans avoir besoin de goto/labels. */
 
+/// Fonctions ajoutées au programme généré quand il utilise des variables de texte
+const TEXT_HELPERS: &str = r#"// Le texte rangé à partir de la case a (cap octets au maximum), sans son 0 final
+fn t_get(tape: &[u8], a: usize, cap: usize) -> &[u8] {
+    let t = &tape[a..a + cap];
+    let n = t.iter().position(|&b| b == 0).unwrap_or(cap);
+    &t[..n]
+}
+
+// Range un texte à partir de la case a. Trop long, il est coupé, mais jamais au milieu d'une lettre accentuée.
+fn t_set(tape: &mut [u8], a: usize, cap: usize, t: &[u8]) {
+    let mut n = t.len();
+    if n > cap {
+        n = cap;
+        while n > 0 && t[n] & 0xC0 == 0x80 {
+            n -= 1;
+        }
+    }
+    tape[a..a + n].copy_from_slice(&t[..n]);
+    tape[a + n] = 0;
+}
+
+"#;
+
 fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
     let moves_ptr = p.ops.iter().any(|op| {
         matches!(op.kind, OpKind::Move | OpKind::ScanR | OpKind::ScanL | OpKind::Goto | OpKind::Call)
     });
     let uses_in = p.ops.iter().any(|op| matches!(op.kind, OpKind::In));
-    let uses_readstr = p.ops.iter().any(|op| matches!(op.kind, OpKind::ReadStr));
+    let uses_readstr = p.ops.iter().any(|op| matches!(op.kind, OpKind::ReadStr))
+        || p.texts.iter().any(|t| matches!(t, TextOp::Read(_)));
     let uses_input = uses_in || uses_readstr;
 
     writeln!(out, "// Fichier généré automatiquement par bfc-rs. Ne pas éditer à la main.")?;
@@ -2031,6 +2468,10 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "static mut STK: [u32; STK_N] = [0; STK_N];")?;
         writeln!(out, "static mut SP: usize = 0;")?;
         writeln!(out)?;
+    }
+
+    if !p.texts.is_empty() {
+        out.write_all(TEXT_HELPERS.as_bytes())?;
     }
 
     // On sépare le corps des fonctions du programme principal
@@ -2148,9 +2589,9 @@ fn main() {
 
     let tokens = lex(&read_file(&src_path));
     check_brackets(&tokens);
-    let (src, texts) = lower(&tokens);
+    let (src, texts, text_ops) = lower(&tokens);
 
-    let mut prog = compile_to_ir(&src, texts);
+    let mut prog = compile_to_ir(&src, texts, text_ops);
     prog.ops = optimize_loops(&prog.ops);
 
     if stats {
