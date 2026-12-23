@@ -808,10 +808,59 @@ qemu-system-x86_64 -kernel bin/bonjour_os        # ouvre une fenêtre : l'écran
 Pour voir l'affichage dans le terminal au lieu d'une fenêtre, ajoutez `-nographic`. On quitte alors avec `Ctrl+A` puis `x`.
 
 - Le langage est le même : variables, textes, fonctions, pile, récursion et calculs donnent les mêmes résultats que sous Linux.
-- **Le clavier n'est pas encore géré** : `,` et `@` donnent une erreur de compilation avec `--os`.
+- **Le clavier fonctionne** : `,`, `@` et `@nom` lisent ce que vous tapez, comme sous Linux. Le programme reçoit la ligne quand vous appuyez sur Entrée. Voir [Le clavier](#le-clavier).
 - L'écran fait 80 colonnes sur 25 lignes et défile quand il est plein. Les accents français courants s'affichent ; un caractère absent de la carte graphique devient `?`.
 - À la fin du programme, la machine s'endort : fermez la fenêtre.
 - Un programme fait avec `--os` ne se lance pas directement dans le terminal (`./bin/bonjour_os` plante).
+
+### Le clavier
+
+- Il est traduit pour un **AZERTY français** : `Maj`, `AltGr` (`@ # { [ |` ...), verrouillage des majuscules, `^` et `¨` suivis d'une voyelle, pavé numérique (toujours en chiffres).
+- La touche Effacement corrige la ligne. Les flèches et les touches de fonction sont ignorées.
+- `Ctrl+D` en début de ligne termine la saisie : `,` reçoit alors 0.
+- Une ligne contient 1023 octets au maximum.
+- Avec `-nographic`, on tape directement dans le terminal.
+- Pendant l'attente d'une touche, le programme interroge le clavier sans arrêt : QEMU utilise alors un cœur du processeur à 100 %.
+
+### Un mini-système
+
+```
+T40: cmd = ""
+T20: nom = ""
+V: fini = 0
+V32: n = 0
+"=== Mini-systeme en Brainfuck 2.0 ===\n".
+"Tapez aide pour la liste des commandes.\n".
+tantque fini == 0
+  "> ".
+  @cmd
+  si cmd == "aide"
+    "aide, nom, compter, stop\n".
+  sinon
+    si cmd == "nom"
+      "Votre nom ? ".
+      @nom
+      "Bonjour ". $nom. " !\n".
+    sinon
+      si cmd == "compter"
+        1 -> n
+        tantque n <= 10
+          #n. " ".
+          n + 1 -> n
+        fin
+        "\n".
+      sinon
+        si cmd == "stop"
+          1 -> fini
+        sinon
+          "Commande inconnue : ". $cmd. "\n".
+        fin
+      fin
+    fin
+  fin
+fin
+"Au revoir !\n".
+```
 
 Ce qui se passe au démarrage : QEMU place le programme en mémoire à l'adresse 1 Mo, le code de démarrage passe le processeur en mode 64 bits, puis le programme écrit les caractères dans la mémoire de l'écran, à l'adresse `0xB8000`.
 
@@ -965,7 +1014,6 @@ Les erreurs indiquent la ligne du problème.
 | `un texte de plusieurs mots s'écrit entre guillemets` | `C: x = petit chat` |
 | `indiquez combien de caractères réserver` | `T: nom = ""` : écrivez `T20: nom = ""` |
 | `nom inconnu : 'x' (pour un texte, mettez des guillemets...)` | `Bob -> nom` au lieu de `"Bob" -> nom` |
-| `la lecture au clavier (',' et '@') n'est pas encore possible avec --os` | `,`, `@` ou `@nom` dans un programme compilé avec `--os` |
 | `chaîne non fermée (il manque le guillemet final)` | guillemet oublié |
 | `caractère non fermé (il manque l'apostrophe finale)` | apostrophe oubliée |
 | `séquence d'échappement inconnue : \x` | un `\` suivi d'un caractère inconnu |
@@ -1018,9 +1066,8 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte, démarrage et affichage sans Linux (`--os`).
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte, démarrage, affichage et clavier AZERTY sans Linux (`--os`).
 
 À venir :
 
-- avec `--os` : lecture du clavier
 - avec `--os` : accès aux vraies adresses de la machine (écran, matériel)

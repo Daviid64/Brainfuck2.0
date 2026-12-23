@@ -2707,8 +2707,290 @@ fn to_cp437(code: u32) -> u8 {
         'ê' => 0x88, 'ë' => 0x89, 'è' => 0x8A, 'ï' => 0x8B, 'î' => 0x8C, 'É' => 0x90, 'ô' => 0x93,
         'ö' => 0x94, 'û' => 0x96, 'ù' => 0x97, 'ñ' => 0xA4, '«' => 0xAE, '»' => 0xAF, '°' => 0xF8,
         'À' | 'Â' => b'A', 'È' | 'Ê' | 'Ë' => b'E', 'Î' | 'Ï' => b'I', 'Ô' => b'O', 'Ù' | 'Û' => b'U',
-        '’' | '‘' => b'\'', '\u{A0}' => b' ',
+        'Ä' => 0x8E, 'Ö' => 0x99, 'Ü' => 0x9A, 'ÿ' => 0x98, '²' => 0xFD, '£' => 0x9C, 'µ' => 0xE6, '§' => 0x15,
+        '¨' => b'"', '’' | '‘' => b'\'', '\u{A0}' => b' ',
         _ => b'?',
+    }
+}
+
+// ── Le clavier ──
+// Il n'envoie pas des lettres mais des numéros de touches, lus sur le port 0x60. On les traduit ici
+// pour un clavier AZERTY français. Une touche relâchée envoie le même numéro + 128.
+// Les caractères reçus par le port série (option -nographic de QEMU) sont acceptés aussi.
+static mut SHIFT: bool = false;
+static mut ALTGR: bool = false;
+static mut CTRL: bool = false;
+static mut CAPS: bool = false;
+static mut EXT: bool = false; // le numéro précédent était 0xE0 : touche « étendue »
+static mut DEAD: char = '\0'; // ^ ou ¨ déjà tapé, en attente de sa voyelle
+
+const LINE_MAX: usize = 1024;
+static mut LINE: [u8; LINE_MAX] = [0; LINE_MAX]; // la ligne en cours de lecture
+static mut LINE_LEN: usize = 0;
+static mut LINE_POS: usize = 0; // prochain caractère à donner au programme
+
+/// Les touches de la rangée des chiffres : normale, avec Maj, avec AltGr
+const ROW: [(char, char, char); 12] = [
+    ('&', '1', '\0'), ('é', '2', '~'), ('"', '3', '#'), ('\'', '4', '{'), ('(', '5', '['), ('-', '6', '|'),
+    ('è', '7', '`'), ('_', '8', '\\'), ('ç', '9', '^'), ('à', '0', '@'), (')', '°', ']'), ('=', '+', '}'),
+];
+
+fn azerty(code: u8, shift: bool, altgr: bool, caps: bool) -> char {
+    if code >= 0x02 && code <= 0x0D {
+        let (normal, maj, gr) = ROW[code as usize - 2];
+        if altgr {
+            return gr;
+        }
+        if caps && !shift {
+            match normal {
+                'é' => return 'É',
+                'è' => return 'È',
+                'ç' => return 'Ç',
+                'à' => return 'À',
+                _ => {}
+            }
+        }
+        return if shift { maj } else { normal };
+    }
+    let letter = match code {
+        0x10..=0x19 => b"azertyuiop"[code as usize - 0x10],
+        0x1E..=0x27 => b"qsdfghjklm"[code as usize - 0x1E],
+        0x2C..=0x31 => b"wxcvbn"[code as usize - 0x2C],
+        _ => 0,
+    };
+    if letter != 0 {
+        if altgr {
+            return if letter == b'e' { '€' } else { '\0' };
+        }
+        return if shift != caps { letter.to_ascii_uppercase() as char } else { letter as char };
+    }
+    if altgr {
+        return '\0';
+    }
+    let (normal, maj) = match code {
+        0x29 => ('²', '²'),
+        0x1A => ('^', '¨'),
+        0x1B => ('$', '£'),
+        0x28 => ('ù', '%'),
+        0x2B => ('*', 'µ'),
+        0x56 => ('<', '>'),
+        0x32 => (',', '?'),
+        0x33 => (';', '.'),
+        0x34 => (':', '/'),
+        0x35 => ('!', '§'),
+        0x39 | 0x0F => (' ', ' '),
+        0x1C => ('\n', '\n'),
+        0x0E => ('\x08', '\x08'),
+        // pavé numérique
+        0x47..=0x53 => {
+            let c = b"789-456+1230."[code as usize - 0x47] as char;
+            (c, c)
+        }
+        0x37 => ('*', '*'),
+        _ => ('\0', '\0'),
+    };
+    if shift { maj } else { normal }
+}
+
+/// ^ puis e donne ê, ¨ puis i donne ï...
+fn accent(dead: char, c: char) -> char {
+    let (from, to) = if dead == '^' { ("aeiouAEIOU ", "âêîôûÂÊÎÔÛ^") } else { ("aeiouyAEIOU ", "äëïöüÿÄËÏÖÜ¨") };
+    match from.chars().position(|x| x == c) {
+        Some(n) => to.chars().nth(n).unwrap_or('\0'),
+        None => '\0',
+    }
+}
+
+struct Keyboard;
+
+impl Keyboard {
+    /// Attend une touche et renvoie son caractère (Ctrl+D donne le code 4)
+    unsafe fn key(&mut self) -> char {
+        loop {
+            let status = inb(0x64);
+            if status != 0xFF && status & 1 != 0 {
+                let code = inb(0x60);
+                if status & 0x20 != 0 {
+                    continue; // c'est la souris
+                }
+                if code == 0xE0 {
+                    EXT = true;
+                    continue;
+                }
+                let ext = EXT;
+                EXT = false;
+                let down = code < 0x80;
+                match (code & 0x7F, ext) {
+                    (0x2A, false) | (0x36, false) => SHIFT = down,
+                    (0x38, true) => ALTGR = down,
+                    (0x1D, _) => CTRL = down,
+                    (0x3A, false) if down => CAPS = !CAPS,
+                    (k, _) if down => {
+                        let c = match (k, ext) {
+                            (0x35, true) => '/',
+                            (0x1C, true) => '\n',
+                            (_, true) => '\0', // flèches, Suppr... : pas de caractère
+                            _ => azerty(k, SHIFT, ALTGR, CAPS),
+                        };
+                        if CTRL && !ALTGR {
+                            if c == 'd' || c == 'D' {
+                                return '\x04';
+                            }
+                            continue;
+                        }
+                        if c == '\0' {
+                            continue;
+                        }
+                        if DEAD != '\0' {
+                            let r = accent(DEAD, c);
+                            DEAD = '\0';
+                            return if r != '\0' { r } else { c };
+                        }
+                        if k == 0x1A && !ext {
+                            DEAD = c;
+                            continue;
+                        }
+                        return c;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let serial = inb(0x3FD);
+            if serial != 0xFF && serial & 1 != 0 {
+                if let Some(c) = self.serial_char() {
+                    return c;
+                }
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    unsafe fn serial_byte(&mut self) -> u8 {
+        while inb(0x3FD) & 1 == 0 {
+            core::hint::spin_loop();
+        }
+        inb(0x3F8)
+    }
+
+    /// Un caractère du port série (de 1 à 4 octets en UTF-8)
+    unsafe fn serial_char(&mut self) -> Option<char> {
+        let b = self.serial_byte();
+        let (left, start) = match b {
+            b'\r' => return Some('\n'),
+            0x7F => return Some('\x08'),
+            b'\n' | 4 | 8 | 32..=0x7E => return Some(b as char),
+            0xC2..=0xDF => (1, b & 0x1F),
+            0xE0..=0xEF => (2, b & 0x0F),
+            0xF0..=0xF4 => (3, b & 0x07),
+            _ => return None,
+        };
+        let mut code = start as u32;
+        for _ in 0..left {
+            code = code << 6 | (self.serial_byte() & 0x3F) as u32;
+        }
+        char::from_u32(code)
+    }
+
+    /// Lit une ligne entière : affiche ce qui est tapé et gère la touche Effacement
+    unsafe fn fill(&mut self) {
+        LINE_LEN = 0;
+        LINE_POS = 0;
+        loop {
+            match self.key() {
+                '\n' => {
+                    LINE[LINE_LEN] = b'\n';
+                    LINE_LEN += 1;
+                    let _ = Screen.write_all(b"\n");
+                    return;
+                }
+                '\x04' => {
+                    // Ctrl+D : fin de la saisie, seulement en début de ligne
+                    if LINE_LEN == 0 {
+                        return;
+                    }
+                }
+                '\x08' => {
+                    if LINE_LEN > 0 {
+                        LINE_LEN -= 1;
+                        // une lettre accentuée occupe plusieurs octets : on les enlève tous
+                        while LINE_LEN > 0 && LINE[LINE_LEN] & 0xC0 == 0x80 {
+                            LINE_LEN -= 1;
+                        }
+                        let _ = Screen.write_all(b"\x08 \x08");
+                    }
+                }
+                c => {
+                    let mut buf = [0u8; 4];
+                    let bytes = c.encode_utf8(&mut buf).as_bytes();
+                    if LINE_LEN + bytes.len() < LINE_MAX {
+                        for &b in bytes {
+                            LINE[LINE_LEN] = b;
+                            LINE_LEN += 1;
+                        }
+                        let _ = Screen.write_all(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Un seul octet, pour l'instruction ','
+    fn read(&mut self, buf: &mut [u8; 1]) -> Result<usize, ()> {
+        unsafe {
+            if LINE_POS >= LINE_LEN {
+                self.fill();
+            }
+            if LINE_POS >= LINE_LEN {
+                return Ok(0);
+            }
+            buf[0] = LINE[LINE_POS];
+            LINE_POS += 1;
+        }
+        Ok(1)
+    }
+
+    /// Une ligne, pour '@' et '@nom'
+    fn read_until(&mut self, end: u8, line: &mut Vec<u8>) -> Result<usize, ()> {
+        let mut b = [0u8; 1];
+        while self.read(&mut b)? > 0 {
+            line.buf[line.n] = b[0];
+            line.n += 1;
+            if b[0] == end || line.n == LINE_MAX {
+                break;
+            }
+        }
+        Ok(line.n)
+    }
+}
+
+/// Une liste d'octets de taille limitée (le vrai Vec de Rust a besoin d'un système)
+struct Vec<T> {
+    buf: [T; LINE_MAX],
+    n: usize,
+}
+
+impl Vec<u8> {
+    fn new() -> Self {
+        Vec { buf: [0; LINE_MAX], n: 0 }
+    }
+    fn pop(&mut self) {
+        self.n -= 1;
+    }
+}
+
+impl core::ops::Deref for Vec<u8> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.n]
+    }
+}
+
+impl IntoIterator for Vec<u8> {
+    type Item = u8;
+    type IntoIter = core::iter::Take<core::array::IntoIter<u8, LINE_MAX>>;
+    fn into_iter(self) -> Self::IntoIter {
+        IntoIterator::into_iter(self.buf).take(self.n)
     }
 }
 
@@ -2848,7 +3130,7 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
             if p.os { "Screen" } else { "io::BufWriter<io::StdoutLock<'static>>" }
         )?;
         if uses_input {
-            write!(out, ", stdin_lock: &mut io::StdinLock<'static>")?;
+            write!(out, ", stdin_lock: &mut {}", if p.os { "Keyboard" } else { "io::StdinLock<'static>" })?;
         }
         writeln!(out, ") {{")?;
         writeln!(out, "    let mut ptr: usize = *pp;")?;
@@ -2871,8 +3153,12 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "    let ptr: usize = 0;")?;
     }
     if uses_input {
-        writeln!(out, "    let stdin = io::stdin();")?;
-        writeln!(out, "    let mut stdin_lock = stdin.lock();")?;
+        if p.os {
+            writeln!(out, "    let mut stdin_lock = Keyboard;")?;
+        } else {
+            writeln!(out, "    let stdin = io::stdin();")?;
+            writeln!(out, "    let mut stdin_lock = stdin.lock();")?;
+        }
     }
     if p.os {
         writeln!(out, "    let mut out = Screen;")?;
@@ -2958,19 +3244,6 @@ fn main() {
     let mut prog = compile_to_ir(&src, texts, text_ops);
     prog.ops = optimize_loops(&prog.ops);
     prog.os = os;
-
-    if os {
-        // le clavier sans Linux viendra plus tard : on refuse clairement au lieu de générer un programme faux
-        let reads = |t: &Token| {
-            matches!(
-                &t.tok,
-                Tok::Instr(',') | Tok::Instr('@') | Tok::Repeat(_, ',') | Tok::Repeat(_, '@') | Tok::Text(TextOp::Read(_))
-            )
-        };
-        if let Some(t) = tokens.iter().find(|t| reads(t)) {
-            lex_error(t.line, "la lecture au clavier (',' et '@') n'est pas encore possible avec --os");
-        }
-    }
 
     if stats {
         print_stats(&src, &prog);
