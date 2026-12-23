@@ -27,13 +27,14 @@ Tout programme Brainfuck classique fonctionne tel quel.
 15. [Textes](#textes)
 16. [La pile](#la-pile)
 17. [Fonctions](#fonctions)
-18. [Mots réservés](#mots-réservés)
-19. [Exemples complets](#exemples-complets)
-20. [Optimisations](#optimisations)
-21. [Messages d'erreur](#messages-derreur)
-22. [Pièges à éviter](#pièges-à-éviter)
-23. [Organisation du projet](#organisation-du-projet)
-24. [Feuille de route](#feuille-de-route)
+18. [Démarrer sans Linux](#démarrer-sans-linux)
+19. [Mots réservés](#mots-réservés)
+20. [Exemples complets](#exemples-complets)
+21. [Optimisations](#optimisations)
+22. [Messages d'erreur](#messages-derreur)
+23. [Pièges à éviter](#pièges-à-éviter)
+24. [Organisation du projet](#organisation-du-projet)
+25. [Feuille de route](#feuille-de-route)
 
 ---
 
@@ -58,6 +59,7 @@ Options :
 |---|---|
 | `-o nom` | nom de l'exécutable produit (par défaut `a.out`) |
 | `--keep-rs` | garde le fichier Rust généré à côté du `.bf` |
+| `--os` | produit un programme qui démarre **sans Linux** (voir [Démarrer sans Linux](#démarrer-sans-linux)) |
 | `--emit-rs` | génère seulement le fichier Rust, sans appeler `rustc` |
 | `--stats` | affiche combien d'instructions l'optimiseur a supprimées |
 | `--help` | affiche l'aide |
@@ -793,6 +795,28 @@ somme_jusqua_n
 
 ---
 
+## Démarrer sans Linux
+
+Avec l'option `--os`, le programme produit n'a besoin d'aucun système : il démarre directement sur la machine et écrit lui-même à l'écran. On le lance dans **QEMU**, une machine virtuelle, sans aucun risque pour l'ordinateur.
+
+```bash
+sudo apt install qemu-system-x86                 # une seule fois
+./bfc --os examples/bonjour_os.bf -o bin/bonjour_os
+qemu-system-x86_64 -kernel bin/bonjour_os        # ouvre une fenêtre : l'écran de la machine
+```
+
+Pour voir l'affichage dans le terminal au lieu d'une fenêtre, ajoutez `-nographic`. On quitte alors avec `Ctrl+A` puis `x`.
+
+- Le langage est le même : variables, textes, fonctions, pile, récursion et calculs donnent les mêmes résultats que sous Linux.
+- **Le clavier n'est pas encore géré** : `,` et `@` donnent une erreur de compilation avec `--os`.
+- L'écran fait 80 colonnes sur 25 lignes et défile quand il est plein. Les accents français courants s'affichent ; un caractère absent de la carte graphique devient `?`.
+- À la fin du programme, la machine s'endort : fermez la fenêtre.
+- Un programme fait avec `--os` ne se lance pas directement dans le terminal (`./bin/bonjour_os` plante).
+
+Ce qui se passe au démarrage : QEMU place le programme en mémoire à l'adresse 1 Mo, le code de démarrage passe le processeur en mode 64 bits, puis le programme écrit les caractères dans la mémoire de l'écran, à l'adresse `0xB8000`.
+
+---
+
 ## Mots réservés
 
 | Mot | Usage |
@@ -941,6 +965,7 @@ Les erreurs indiquent la ligne du problème.
 | `un texte de plusieurs mots s'écrit entre guillemets` | `C: x = petit chat` |
 | `indiquez combien de caractères réserver` | `T: nom = ""` : écrivez `T20: nom = ""` |
 | `nom inconnu : 'x' (pour un texte, mettez des guillemets...)` | `Bob -> nom` au lieu de `"Bob" -> nom` |
+| `la lecture au clavier (',' et '@') n'est pas encore possible avec --os` | `,`, `@` ou `@nom` dans un programme compilé avec `--os` |
 | `chaîne non fermée (il manque le guillemet final)` | guillemet oublié |
 | `caractère non fermé (il manque l'apostrophe finale)` | apostrophe oubliée |
 | `séquence d'échappement inconnue : \x` | un `\` suivi d'un caractère inconnu |
@@ -993,8 +1018,9 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte.
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte, démarrage et affichage sans Linux (`--os`).
 
 À venir :
 
-- génération de code sans bibliothèque standard, pour viser un petit système d'exploitation
+- avec `--os` : lecture du clavier
+- avec `--os` : accès aux vraies adresses de la machine (écran, matériel)

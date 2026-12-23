@@ -185,11 +185,12 @@ struct Program {
     conds: Vec<Cond>,
     mems: Vec<MemOp>,
     texts: Vec<TextOp>,
+    os: bool, // vrai avec --os : programme qui démarre sans système
 }
 
 impl Program {
     fn new() -> Self {
-        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new(), mems: Vec::new(), texts: Vec::new() }
+        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new(), mems: Vec::new(), texts: Vec::new(), os: false }
     }
 
     fn emit(&mut self, kind: OpKind, arg: i32) {
@@ -2354,7 +2355,11 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
             OpKind::Text => match &p.texts[op.arg as usize] {
                 TextOp::Set(parts, dst) => {
                     let list: Vec<String> = parts.iter().map(part_rust).collect();
-                    writeln!(out, "    {{ let t = [{}].concat(); t_set(&mut tape[..], {}, {}, &t); }}", list.join(", "), dst.addr, dst.cap)?;
+                    if p.os {
+                        writeln!(out, "    {{ let t = t_join(&[{}]); t_set(&mut tape[..], {}, {}, t); }}", list.join(", "), dst.addr, dst.cap)?;
+                    } else {
+                        writeln!(out, "    {{ let t = [{}].concat(); t_set(&mut tape[..], {}, {}, &t); }}", list.join(", "), dst.addr, dst.cap)?;
+                    }
                 }
                 TextOp::Print(v) => {
                     writeln!(out, "    out.write_all({}).unwrap();", part_rust(&Part::Var(*v)))?;
@@ -2419,6 +2424,343 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
    + la pile loop_stack), donc on peut les traduire directement en
    `while tape[ptr] != 0 { ... }` sans avoir besoin de goto/labels. */
 
+/// Début du programme généré avec --os : démarrage du processeur et affichage, sans Linux
+const OS_PRELUDE: &str = r###"#![no_std]
+#![no_main]
+// memcpy, memset... : Rust prévient quand un programme les définit lui-même. Ici c'est voulu, il n'y a pas de Linux pour les fournir.
+#![allow(unused_macros, unused_imports, suspicious_runtime_symbol_definitions)]
+use core::arch::{asm, global_asm};
+use core::fmt::Write;
+
+// ── Démarrage ──
+// Le chargeur (QEMU ou GRUB) lit l'en-tête multiboot, place le programme à l'adresse 1 Mo et saute à _start.
+// Le processeur est alors en mode 32 bits : on prépare la mémoire, puis on passe en mode 64 bits.
+global_asm!(r#"
+.section .multiboot, "a"
+.align 4
+mb_header:
+    .long 0x1BADB002
+    .long 0x00010003
+    .long -(0x1BADB002 + 0x00010003)
+    .long mb_header
+    .long __load_start
+    .long __load_end
+    .long __bss_end
+    .long _start
+
+.section .boot, "ax"
+.code32
+.globl _start
+_start:
+    cli
+    cld
+    movl $stack_top, %esp
+
+    // tables de pages : les 4 premiers Go, adresse virtuelle = adresse physique, par pages de 2 Mo
+    movl $page_p3 + 3, page_p4
+    movl $page_p2 + 0x0003, page_p3
+    movl $page_p2 + 0x1003, page_p3 + 8
+    movl $page_p2 + 0x2003, page_p3 + 16
+    movl $page_p2 + 0x3003, page_p3 + 24
+    movl $page_p2, %edi
+    movl $0x83, %eax
+    movl $2048, %ecx
+1:  movl %eax, (%edi)
+    addl $0x200000, %eax
+    addl $8, %edi
+    decl %ecx
+    jnz 1b
+
+    movl $page_p4, %eax
+    movl %eax, %cr3
+    movl %cr4, %eax
+    orl $0x620, %eax            // PAE, et instructions SSE autorisées
+    movl %eax, %cr4
+    movl $0xC0000080, %ecx      // registre EFER : mode long
+    rdmsr
+    orl $0x100, %eax
+    wrmsr
+    movl %cr0, %eax
+    andl $0xFFFFFFFB, %eax      // calculs SSE par le processeur
+    orl $0x80000002, %eax       // pagination activée
+    movl %eax, %cr0
+    lgdt gdt_ptr
+    pushl $8
+    pushl $start64
+    lretl
+
+.code64
+start64:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw %ax, %fs
+    movw %ax, %gs
+    movq $stack_top, %rsp
+    xorl %ebp, %ebp
+    call bf_main
+2:  hlt
+    jmp 2b
+
+.section .rodata
+.align 8
+gdt:
+    .quad 0
+    .quad 0x00AF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+gdt_ptr:
+    .word . - gdt - 1
+    .long gdt
+
+.section .bss
+.align 4096
+page_p4: .skip 4096
+page_p3: .skip 4096
+page_p2: .skip 16384
+.align 16
+stack_bottom: .skip 16777216
+stack_top:
+"#, options(att_syntax));
+
+// ── Fonctions de base que Linux fournit d'habitude ──
+#[no_mangle]
+pub unsafe extern "C" fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+    asm!("rep movsb", inout("rdi") d => _, inout("rsi") s => _, inout("rcx") n => _, options(nostack, preserves_flags));
+    d
+}
+#[no_mangle]
+pub unsafe extern "C" fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+    if (d as usize) <= (s as usize) || (d as usize) >= (s as usize) + n {
+        return memcpy(d, s, n);
+    }
+    asm!("std", "rep movsb", "cld", inout("rdi") d.add(n - 1) => _, inout("rsi") s.add(n - 1) => _, inout("rcx") n => _, options(nostack));
+    d
+}
+#[no_mangle]
+pub unsafe extern "C" fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8 {
+    asm!("rep stosb", inout("rdi") d => _, in("al") c as u8, inout("rcx") n => _, options(nostack, preserves_flags));
+    d
+}
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let mut i = 0;
+    while i < n {
+        let (x, y) = (*a.add(i), *b.add(i));
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        i += 1;
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    memcmp(a, b, n)
+}
+
+unsafe fn outb(port: u16, v: u8) {
+    asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags));
+}
+unsafe fn inb(port: u16) -> u8 {
+    let v: u8;
+    asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+/// Fin du programme : le processeur se met en sommeil
+fn halt() -> ! {
+    loop {
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) }
+    }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    let _ = Screen.write_all(b"\nErreur interne : programme arrete\n");
+    halt()
+}
+
+// ── L'écran : 80 x 25 caractères, rangés en mémoire à partir de l'adresse 0xB8000 ──
+// Chaque caractère occupe 2 octets : le code du caractère, puis sa couleur.
+// Tout est aussi envoyé sur le port série (option -serial stdio de QEMU).
+const VGA: *mut u16 = 0xB8000 as *mut u16;
+const COLOR: u16 = 0x0700; // gris clair sur noir
+static mut POS: usize = 0; // position du curseur, de 0 à 1999
+static mut UTF_LEFT: u8 = 0; // octets encore attendus pour finir une lettre accentuée
+static mut UTF_CODE: u32 = 0;
+
+struct Screen;
+
+impl Screen {
+    fn init(&mut self) {
+        unsafe {
+            for i in 0..2000 {
+                VGA.add(i).write_volatile(COLOR | 32);
+            }
+            // port série : 115200 bauds, 8 bits
+            outb(0x3F9, 0);
+            outb(0x3FB, 0x80);
+            outb(0x3F8, 1);
+            outb(0x3F9, 0);
+            outb(0x3FB, 3);
+            outb(0x3FA, 0xC7);
+            self.cursor();
+        }
+    }
+
+    unsafe fn cursor(&mut self) {
+        outb(0x3D4, 14);
+        outb(0x3D5, (POS >> 8) as u8);
+        outb(0x3D4, 15);
+        outb(0x3D5, POS as u8);
+    }
+
+    unsafe fn serial(&mut self, b: u8) {
+        let mut tries = 0;
+        while inb(0x3FD) & 0x20 == 0 && tries < 100_000 {
+            tries += 1;
+        }
+        outb(0x3F8, b);
+    }
+
+    /// Place un caractère (déjà traduit pour la carte graphique) et fait défiler l'écran si besoin
+    unsafe fn put(&mut self, b: u8) {
+        match b {
+            b'\n' => POS = (POS / 80 + 1) * 80,
+            b'\r' => POS = POS / 80 * 80,
+            b'\t' => POS = (POS / 8 + 1) * 8,
+            8 => POS = POS.saturating_sub(1),
+            _ => {
+                VGA.add(POS).write_volatile(COLOR | b as u16);
+                POS += 1;
+            }
+        }
+        if POS >= 2000 {
+            for i in 0..1920 {
+                VGA.add(i).write_volatile(VGA.add(i + 80).read_volatile());
+            }
+            for i in 1920..2000 {
+                VGA.add(i).write_volatile(COLOR | 32);
+            }
+            POS -= 80;
+        }
+    }
+
+    /// Les lettres accentuées arrivent en UTF-8 (2 octets ou plus) : on les traduit pour la carte graphique
+    unsafe fn byte(&mut self, b: u8) {
+        if UTF_LEFT > 0 && b & 0xC0 == 0x80 {
+            UTF_CODE = UTF_CODE << 6 | (b & 0x3F) as u32;
+            UTF_LEFT -= 1;
+            if UTF_LEFT == 0 {
+                self.put(to_cp437(UTF_CODE));
+            }
+            return;
+        }
+        UTF_LEFT = 0;
+        match b {
+            0xC2..=0xDF => {
+                UTF_LEFT = 1;
+                UTF_CODE = (b & 0x1F) as u32;
+            }
+            0xE0..=0xEF => {
+                UTF_LEFT = 2;
+                UTF_CODE = (b & 0x0F) as u32;
+            }
+            0xF0..=0xF4 => {
+                UTF_LEFT = 3;
+                UTF_CODE = (b & 0x07) as u32;
+            }
+            _ => self.put(b),
+        }
+    }
+
+    fn write_all(&mut self, t: &[u8]) -> Result<(), ()> {
+        unsafe {
+            for &b in t {
+                if b == b'\n' {
+                    self.serial(b'\r');
+                }
+                self.serial(b);
+                self.byte(b);
+            }
+            self.cursor();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+impl core::fmt::Write for Screen {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let _ = self.write_all(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn to_cp437(code: u32) -> u8 {
+    match char::from_u32(code).unwrap_or('?') {
+        'Ç' => 0x80, 'ü' => 0x81, 'é' => 0x82, 'â' => 0x83, 'ä' => 0x84, 'à' => 0x85, 'ç' => 0x87,
+        'ê' => 0x88, 'ë' => 0x89, 'è' => 0x8A, 'ï' => 0x8B, 'î' => 0x8C, 'É' => 0x90, 'ô' => 0x93,
+        'ö' => 0x94, 'û' => 0x96, 'ù' => 0x97, 'ñ' => 0xA4, '«' => 0xAE, '»' => 0xAF, '°' => 0xF8,
+        'À' | 'Â' => b'A', 'È' | 'Ê' | 'Ë' => b'E', 'Î' | 'Ï' => b'I', 'Ô' => b'O', 'Ù' | 'Û' => b'U',
+        '’' | '‘' => b'\'', '\u{A0}' => b' ',
+        _ => b'?',
+    }
+}
+
+macro_rules! eprintln {
+    ($($t:tt)*) => {{ let _ = write!(Screen, $($t)*); let _ = Screen.write_all(b"\n"); }};
+}
+
+mod std {
+    pub mod process {
+        pub fn exit(_: i32) -> ! {
+            crate::halt()
+        }
+    }
+}
+
+// Met bout à bout plusieurs textes dans une zone de travail
+static mut JOIN: [u8; 30000] = [0; 30000];
+fn t_join(parts: &[&[u8]]) -> &'static [u8] {
+    unsafe {
+        let mut n = 0;
+        for p in parts {
+            for &b in p.iter() {
+                if n < 30000 {
+                    JOIN[n] = b;
+                    n += 1;
+                }
+            }
+        }
+        &JOIN[..n]
+    }
+}
+
+"###;
+
+/// Plan de la mémoire du programme généré avec --os (pour l'éditeur de liens)
+const OS_LINK: &str = r#"ENTRY(_start)
+PROVIDE(rust_eh_personality = 0);
+PHDRS { all PT_LOAD FLAGS(7); }
+SECTIONS {
+  . = 1M;
+  __load_start = .;
+  .multiboot : { KEEP(*(.multiboot)) } :all
+  .text : { KEEP(*(.boot)) *(.text .text.*) } :all
+  .rodata : ALIGN(16) { *(.rodata .rodata.*) } :all
+  .data : ALIGN(16) { *(.data .data.*) *(.got .got.*) } :all
+  __load_end = .;
+  .bss : ALIGN(4096) { *(.bss .bss.*) *(COMMON) } :all
+  __bss_end = .;
+  /DISCARD/ : { *(.eh_frame*) *(.gcc_except_table*) *(.note*) *(.comment*) }
+}
+"#;
+
 /// Fonctions ajoutées au programme généré quand il utilise des variables de texte
 const TEXT_HELPERS: &str = r#"// Le texte rangé à partir de la case a (cap octets au maximum), sans son 0 final
 fn t_get(tape: &[u8], a: usize, cap: usize) -> &[u8] {
@@ -2453,15 +2795,19 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
 
     writeln!(out, "// Fichier généré automatiquement par bfc-rs. Ne pas éditer à la main.")?;
     writeln!(out, "#![allow(unknown_lints, static_mut_refs, unused_assignments, unused_mut, unused_variables, dead_code, unused_parens)]")?;
-    let mut imports = vec!["self", "Write"];
-    if uses_in {
-        imports.push("Read");
+    if p.os {
+        out.write_all(OS_PRELUDE.as_bytes())?;
+    } else {
+        let mut imports = vec!["self", "Write"];
+        if uses_in {
+            imports.push("Read");
+        }
+        if uses_readstr {
+            imports.push("BufRead");
+        }
+        writeln!(out, "use std::io::{{{}}};", imports.join(", "))?;
+        writeln!(out)?;
     }
-    if uses_readstr {
-        imports.push("BufRead");
-    }
-    writeln!(out, "use std::io::{{{}}};", imports.join(", "))?;
-    writeln!(out)?;
     if p.mems.iter().any(|m| matches!(m.kind, 'P' | 'Q' | 'O')) {
         writeln!(out, "#[allow(unknown_lints, static_mut_refs)]")?;
         writeln!(out, "const STK_N: usize = 1_000_000;")?;
@@ -2496,8 +2842,10 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
     for (k, body) in funcs.iter().enumerate() {
         write!(
             out,
-            "fn f{}(tape: &mut [u8; {}], pp: &mut usize, out: &mut io::BufWriter<io::StdoutLock<'static>>",
-            k, TAPE_SIZE
+            "fn f{}(tape: &mut [u8; {}], pp: &mut usize, out: &mut {}",
+            k,
+            TAPE_SIZE,
+            if p.os { "Screen" } else { "io::BufWriter<io::StdoutLock<'static>>" }
         )?;
         if uses_input {
             write!(out, ", stdin_lock: &mut io::StdinLock<'static>")?;
@@ -2510,7 +2858,12 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
         writeln!(out)?;
     }
 
-    writeln!(out, "fn main() {{")?;
+    if p.os {
+        writeln!(out, "#[no_mangle]")?;
+        writeln!(out, "pub extern \"C\" fn bf_main() -> ! {{")?;
+    } else {
+        writeln!(out, "fn main() {{")?;
+    }
     writeln!(out, "    let mut tape: [u8; {}] = [0; {}];", TAPE_SIZE, TAPE_SIZE)?;
     if moves_ptr {
         writeln!(out, "    let mut ptr: usize = 0;")?;
@@ -2521,13 +2874,21 @@ fn gen_rust(p: &Program, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "    let stdin = io::stdin();")?;
         writeln!(out, "    let mut stdin_lock = stdin.lock();")?;
     }
-    writeln!(out, "    let stdout = io::stdout();")?;
-    writeln!(out, "    let mut out = io::BufWriter::new(stdout.lock());")?;
+    if p.os {
+        writeln!(out, "    let mut out = Screen;")?;
+        writeln!(out, "    out.init();")?;
+    } else {
+        writeln!(out, "    let stdout = io::stdout();")?;
+        writeln!(out, "    let mut out = io::BufWriter::new(stdout.lock());")?;
+    }
     writeln!(out)?;
 
     gen_ops(p, &main_ops, &mut out, uses_input, false)?;
 
     writeln!(out, "    out.flush().unwrap();")?;
+    if p.os {
+        writeln!(out, "    halt()")?;
+    }
     writeln!(out, "}}")?;
     Ok(())
 }
@@ -2553,6 +2914,7 @@ fn main() {
     let mut keep_rs = false;
     let mut stats = false;
     let mut emit_rs_only = false;
+    let mut os = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -2564,10 +2926,12 @@ fn main() {
             "--keep-rs" => keep_rs = true,
             "--stats" => stats = true,
             "--emit-rs" => emit_rs_only = true,
+            "--os" => os = true,
             "--help" => {
-                println!("usage: bfc <source.bf> [-o output] [--keep-rs] [--stats] [--emit-rs]");
+                println!("usage: bfc <source.bf> [-o output] [--os] [--keep-rs] [--stats] [--emit-rs]");
                 println!("Options:");
                 println!("  -o <output>     nom du binaire de sortie (défaut: a.out)");
+                println!("  --os            programme qui démarre sans système (à lancer dans QEMU)");
                 println!("  --keep-rs       conserver le fichier .rs intermédiaire");
                 println!("  --stats         afficher les statistiques d'optimisation");
                 println!("  --emit-rs       générer uniquement le code Rust");
@@ -2593,6 +2957,20 @@ fn main() {
 
     let mut prog = compile_to_ir(&src, texts, text_ops);
     prog.ops = optimize_loops(&prog.ops);
+    prog.os = os;
+
+    if os {
+        // le clavier sans Linux viendra plus tard : on refuse clairement au lieu de générer un programme faux
+        let reads = |t: &Token| {
+            matches!(
+                &t.tok,
+                Tok::Instr(',') | Tok::Instr('@') | Tok::Repeat(_, ',') | Tok::Repeat(_, '@') | Tok::Text(TextOp::Read(_))
+            )
+        };
+        if let Some(t) = tokens.iter().find(|t| reads(t)) {
+            lex_error(t.line, "la lecture au clavier (',' et '@') n'est pas encore possible avec --os");
+        }
+    }
 
     if stats {
         print_stats(&src, &prog);
@@ -2622,10 +3000,30 @@ fn main() {
         println!("Code Rust généré : {}", rs_path);
     } else {
         // Compilation avec rustc
-        let status = Command::new("rustc")
-            .args(["-O", "-o", &out_name, &rs_path])
+        let mut cmd = Command::new("rustc");
+        cmd.args(["-O", "-o", &out_name, &rs_path]);
+        let ld_path = format!("/tmp/bfc_{}.ld", std::process::id());
+        if os {
+            fs::write(&ld_path, OS_LINK).unwrap_or_else(|e| {
+                eprintln!("Impossible de créer {}: {}", ld_path, e);
+                exit(1);
+            });
+            cmd.args(["--edition", "2021", "--target", "x86_64-unknown-linux-gnu"]);
+            for opt in ["panic=abort", "relocation-model=static", "no-redzone=yes", "strip=symbols", "default-linker-libraries=no"] {
+                cmd.args(["-C", opt]);
+            }
+            for opt in ["-nostartfiles", "-nostdlib", "-static", "-Wl,-z,norelro", "-Wl,--build-id=none", "-Wl,-z,max-page-size=4096"] {
+                cmd.args(["-C", &format!("link-arg={}", opt)]);
+            }
+            cmd.args(["-C", &format!("link-arg=-Wl,-T,{}", ld_path)]);
+        }
+        let status = cmd
             .status()
             .expect("Impossible d'exécuter rustc (est-il installé et dans le PATH ?)");
+
+        if os {
+            let _ = fs::remove_file(&ld_path);
+        }
 
         if keep_rs {
             let mut dst = src_path.clone();
@@ -2646,5 +3044,8 @@ fn main() {
         }
 
         eprintln!("Compilé → {}", out_name);
+        if os {
+            eprintln!("À lancer avec : qemu-system-x86_64 -kernel {}", out_name);
+        }
     }
 }
