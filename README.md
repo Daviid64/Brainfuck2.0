@@ -885,6 +885,7 @@ Pour voir l'affichage dans le terminal au lieu d'une fenêtre, ajoutez `-nograph
 - Le langage est le même : variables, textes, fonctions, pile, récursion et calculs donnent les mêmes résultats que sous Linux.
 - **Le clavier fonctionne** : `,`, `@` et `@nom` lisent ce que vous tapez, comme sous Linux. Le programme reçoit la ligne quand vous appuyez sur Entrée. Voir [Le clavier](#le-clavier).
 - L'écran fait 80 colonnes sur 25 lignes et défile quand il est plein. Les accents français courants s'affichent ; un caractère absent de la carte graphique devient `?`.
+- Afficher le caractère 12 efface l'écran : `12 -> c`, puis `P -> c .`
 - À la fin du programme, la machine s'endort : fermez la fenêtre.
 - Un programme fait avec `--os` ne se lance pas directement dans le terminal (`./bin/bonjour_os` plante).
 
@@ -1018,6 +1019,41 @@ tantque fini == 0
 fin
 "Au revoir !\n".
 ```
+
+### Un mini-Forth : programmer dans la machine
+
+`examples/forth.bf` est un interpréteur façon Forth, écrit entièrement en Brainfuck 2.0. Il exécute tout de suite ce que l'on tape, sous Linux comme sans Linux.
+
+```bash
+./bfc --os examples/forth.bf -o bin/forth_os && qemu-system-x86_64 -kernel bin/forth_os
+```
+
+On tape les nombres d'abord, l'opération ensuite, avec un espace entre chaque mot :
+
+```
+> 5 3 + .
+8
+> 10 2 * 4 - .
+16
+> 12 dup * .
+144
+```
+
+| Mot | Effet |
+|---|---|
+| `12`, `-5` | pose un nombre sur la pile |
+| `+` `-` `*` `/` `mod` | prend les deux nombres du dessus et pose le résultat |
+| `.` | enlève le nombre du dessus et l'affiche |
+| `.s` | montre toute la pile sans la modifier |
+| `dup` | copie le nombre du dessus |
+| `drop` | jette le nombre du dessus |
+| `swap` | échange les deux nombres du dessus |
+| `over` | copie le deuxième nombre |
+| `vide` | vide la pile |
+| `efface` | efface l'écran (avec `--os`) |
+| `aide`, `stop` | liste des mots, quitter |
+
+Les nombres vont de -2147483647 à 2147483647, et la pile en contient 200. Une erreur abandonne la ligne et vide la pile.
 
 Ce qui se passe au démarrage : QEMU place le programme en mémoire à l'adresse 1 Mo, le code de démarrage passe le processeur en mode 64 bits, puis le programme écrit les caractères dans la mémoire de l'écran, à l'adresse `0xB8000`.
 

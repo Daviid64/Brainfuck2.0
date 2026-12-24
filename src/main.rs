@@ -3157,6 +3157,13 @@ impl Screen {
             b'\r' => POS = POS / 80 * 80,
             b'\t' => POS = (POS / 8 + 1) * 8,
             8 => POS = POS.saturating_sub(1),
+            12 => {
+                // caractère 12 : efface l'écran et revient en haut à gauche
+                for i in 0..2000 {
+                    VGA.add(i).write_volatile(COLOR | 32);
+                }
+                POS = 0;
+            }
             _ => {
                 VGA.add(POS).write_volatile(COLOR | b as u16);
                 POS += 1;
@@ -3207,7 +3214,13 @@ impl Screen {
                 if b == b'\n' {
                     self.serial(b'\r');
                 }
-                self.serial(b);
+                if b == 12 {
+                    for &e in b"\x1b[2J\x1b[H" {
+                        self.serial(e); // la même demande, pour un terminal (-nographic)
+                    }
+                } else {
+                    self.serial(b);
+                }
                 self.byte(b);
             }
             self.cursor();
