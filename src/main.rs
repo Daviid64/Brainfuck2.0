@@ -125,6 +125,7 @@ enum Tok {
     While(VarRef, char, Rhs), // tantque a < b   (variable, comparaison, opérande)
     Text(TextOp),         // opération sur les textes
     Else,                 // sinon
+    ElseIf,               // sinonsi (suivi de sa condition, un jeton If)
     End,                  // fin
     FnStart(usize),       // F: nom   (début de la définition de la fonction n°)
     FnEnd,                // :F       (fin de la définition)
@@ -1122,7 +1123,7 @@ fn lex(src: &str) -> Vec<Token> {
                     i += 1;
                 }
                 let name: String = chars[name_start..i].iter().collect();
-                if ["C", "P", "V", "V8", "V16", "V32", "T", "F", "si", "sinon", "tantque", "fin", "pile"].contains(&name.as_str()) {
+                if ["C", "P", "V", "V8", "V16", "V32", "T", "F", "si", "sinon", "sinonsi", "tantque", "fin", "pile"].contains(&name.as_str()) {
                     lex_error(line, &format!("'{}' est un nom réservé", name));
                 }
                 if let Some(&(_, prev)) = consts.get(&name) {
@@ -1278,16 +1279,19 @@ fn lex(src: &str) -> Vec<Token> {
                 tokens.push(Token { tok: Tok::End, line });
                 continue;
             }
-            if word == "si" || word == "tantque" {
+            if word == "si" || word == "sinonsi" || word == "tantque" {
+                if word == "sinonsi" {
+                    tokens.push(Token { tok: Tok::ElseIf, line });
+                }
                 let mut j = i;
                 if let Some((src, cmp, rhs)) = read_text_condition(&chars, &mut j, line, &consts, &word) {
-                    let op = if word == "si" { TextOp::If(src, cmp, rhs) } else { TextOp::While(src, cmp, rhs) };
+                    let op = if word != "tantque" { TextOp::If(src, cmp, rhs) } else { TextOp::While(src, cmp, rhs) };
                     tokens.push(Token { tok: Tok::Text(op), line });
                     i = j;
                     continue;
                 }
                 let (src, cmp, rhs) = read_condition(&chars, &mut j, line, &consts, &word);
-                let tok = if word == "si" { Tok::If(src, cmp, rhs) } else { Tok::While(src, cmp, rhs) };
+                let tok = if word != "tantque" { Tok::If(src, cmp, rhs) } else { Tok::While(src, cmp, rhs) };
                 tokens.push(Token { tok, line });
                 i = j;
                 continue;
@@ -1450,8 +1454,31 @@ fn check_brackets(tokens: &[Token]) {
     // pile des blocs ouverts : (genre, ligne, 'sinon' déjà vu ?)
     // genre : '[' boucle crochets, 's' un "si", 't' un "tantque", 'f' une fonction
     let mut stack: Vec<(char, usize, bool)> = Vec::new();
+    let mut after_elseif = false; // la condition d'un "sinonsi" n'ouvre pas de nouveau bloc
     for t in tokens {
+        if after_elseif {
+            after_elseif = false;
+            continue;
+        }
         match &t.tok {
+            Tok::ElseIf => {
+                match stack.last() {
+                    Some(('s', _, false)) => {}
+                    Some(('s', l, _)) => {
+                        eprintln!("Erreur ligne {} : 'sinonsi' après le 'sinon' du 'si' de la ligne {} : 'sinon' doit être le dernier", t.line, l);
+                        exit(1);
+                    }
+                    Some(('t', l, _)) => {
+                        eprintln!("Erreur ligne {} : 'sinonsi' dans le 'tantque' de la ligne {} : 'sinonsi' n'existe que pour 'si'", t.line, l);
+                        exit(1);
+                    }
+                    _ => {
+                        eprintln!("Erreur ligne {} : 'sinonsi' sans 'si'", t.line);
+                        exit(1);
+                    }
+                }
+                after_elseif = true;
+            }
             Tok::Instr('[') => stack.push(('[', t.line, false)),
             Tok::Instr(']') => match stack.pop() {
                 None => {
@@ -1540,6 +1567,39 @@ fn check_brackets(tokens: &[Token]) {
         }
         exit(1);
     }
+}
+
+/// Remplace chaque "sinonsi" par "sinon si", et ajoute les "fin" correspondants :
+///     si A ... sinonsi B ... sinon ... fin     devient     si A ... sinon si B ... sinon ... fin fin
+/// (à appeler après check_brackets : les blocs sont donc bien formés)
+fn expand_elseif(tokens: Vec<Token>) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    let mut extra: Vec<usize> = Vec::new(); // pour chaque bloc ouvert : nombre de "fin" à ajouter
+    let mut after_elseif = false;
+    for t in tokens {
+        match &t.tok {
+            Tok::ElseIf => {
+                *extra.last_mut().unwrap() += 1;
+                after_elseif = true;
+                out.push(Token { tok: Tok::Else, line: t.line });
+                continue;
+            }
+            Tok::If(..) | Tok::While(..) | Tok::Text(TextOp::If(..)) | Tok::Text(TextOp::While(..)) => {
+                if !after_elseif {
+                    extra.push(0);
+                }
+            }
+            Tok::End => {
+                for _ in 0..extra.pop().unwrap() {
+                    out.push(Token { tok: Tok::End, line: t.line });
+                }
+            }
+            _ => {}
+        }
+        after_elseif = false;
+        out.push(t);
+    }
+    out
 }
 
 /// Écriture d'une adresse dans le texte interne : v12x2 (variable) ou k100 (nombre fixe)
@@ -1642,6 +1702,7 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>, Vec<TextOp>) {
                 out.push_str(&format!("\"{} ", text_ops.len())); // numéro de l'opération
                 text_ops.push(op.clone());
             }
+            Tok::ElseIf => {} // déjà remplacé par expand_elseif
             Tok::Else => out.push_str("| "),
             Tok::End => out.push_str("; "),
             Tok::Copy(src, dst) => {
@@ -3239,6 +3300,7 @@ fn main() {
 
     let tokens = lex(&read_file(&src_path));
     check_brackets(&tokens);
+    let tokens = expand_elseif(tokens);
     let (src, texts, text_ops) = lower(&tokens);
 
     let mut prog = compile_to_ir(&src, texts, text_ops);

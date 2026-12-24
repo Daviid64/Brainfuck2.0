@@ -489,6 +489,7 @@ fin
 
 - Après `si` : une **variable**, une comparaison, puis une variable, un nombre de 0 à 4 294 967 295, une constante ou un calcul entre parenthèses. La comparaison utilise les valeurs complètes, quelles que soient les largeurs.
 - `sinon` est facultatif ; `fin` est obligatoire.
+- Pour choisir entre plus de deux cas, utilisez [`sinonsi`](#plusieurs-cas--sinonsi).
 - Les `si` peuvent s'imbriquer entre eux et avec les boucles `[ ]`, à condition de se fermer dans l'ordre.
 - Les symboles `<` et `>` ne sont des comparaisons qu'**après `si`**. Partout ailleurs ils déplacent le pointeur, même juste après une condition : `si a < b >> 65+ . fin` compare, puis déplace de deux cases.
 - La condition ne déplace pas le pointeur.
@@ -502,6 +503,28 @@ sinon
   "grand\n".
 fin
 ```
+
+### Plusieurs cas : sinonsi
+
+`sinonsi` teste une autre condition quand les précédentes sont fausses. **Un seul `fin`** ferme toute la suite.
+
+```
+V: note = 14
+si note >= 16
+  "tres bien\n".
+sinonsi note >= 12
+  "bien\n".
+sinonsi note >= 10
+  "passable\n".
+sinon
+  "insuffisant\n".
+fin                          // bien
+```
+
+- Les conditions sont essayées dans l'ordre : seul le **premier** cas vrai est exécuté.
+- On peut mettre autant de `sinonsi` que l'on veut, avec des nombres ou des textes (`sinonsi cmd == "aide"`).
+- `sinon` est facultatif, mais doit être le dernier.
+- `sinonsi` s'écrit en un seul mot. `sinon si` en deux mots ouvre un nouveau `si`, qui a besoin de son propre `fin`.
 
 ---
 
@@ -836,27 +859,21 @@ tantque fini == 0
   @cmd
   si cmd == "aide"
     "aide, nom, compter, stop\n".
-  sinon
-    si cmd == "nom"
-      "Votre nom ? ".
-      @nom
-      "Bonjour ". $nom. " !\n".
-    sinon
-      si cmd == "compter"
-        1 -> n
-        tantque n <= 10
-          #n. " ".
-          n + 1 -> n
-        fin
-        "\n".
-      sinon
-        si cmd == "stop"
-          1 -> fini
-        sinon
-          "Commande inconnue : ". $cmd. "\n".
-        fin
-      fin
+  sinonsi cmd == "nom"
+    "Votre nom ? ".
+    @nom
+    "Bonjour ". $nom. " !\n".
+  sinonsi cmd == "compter"
+    1 -> n
+    tantque n <= 10
+      #n. " ".
+      n + 1 -> n
     fin
+    "\n".
+  sinonsi cmd == "stop"
+    1 -> fini
+  sinon
+    "Commande inconnue : ". $cmd. "\n".
   fin
 fin
 "Au revoir !\n".
@@ -875,7 +892,7 @@ Ce qui se passe au démarrage : QEMU place le programme en mémoire à l'adresse
 | `P` | placer le pointeur (`P -> ...`) |
 | `T` | déclarer une variable de texte (`T20: nom = "texte"`) |
 | `F` | définir une fonction (`F: nom ... :F`) |
-| `si`, `sinon`, `tantque`, `fin` | conditions et boucles |
+| `si`, `sinonsi`, `sinon`, `tantque`, `fin` | conditions et boucles |
 | `pile` | la pile (`x -> pile`, `pile -> x`) |
 
 Ils ne peuvent pas servir de noms de constantes ou de variables.
@@ -975,6 +992,8 @@ Les erreurs indiquent la ligne du problème.
 | `N '[' non fermé(s) (le dernier à la ligne L)` | il manque des `]` |
 | `le 'si' de la ligne L n'est jamais fermé (il manque 'fin')` | un `si` sans `fin` |
 | `'sinon' sans 'si'` | `sinon` en dehors d'un `si` |
+| `'sinonsi' sans 'si'` | `sinonsi` en dehors d'un `si` |
+| `'sinonsi' après le 'sinon' ...` | `sinon` doit être le dernier cas |
 | `deuxième 'sinon' pour le 'si' de la ligne L` | deux `sinon` pour un même `si` |
 | `le 'tantque' de la ligne L n'est jamais fermé (il manque 'fin')` | un `tantque` sans `fin` |
 | `'sinon' dans le 'tantque' de la ligne L` | `sinon` n'existe que pour `si` |
@@ -990,7 +1009,7 @@ Les erreurs indiquent la ligne du problème.
 | `':F' alors que le 'si' de la ligne L n'est pas fermé` | un bloc ouvert dans la fonction n'est pas fermé |
 | `'x' est une fonction : elle s'appelle par son nom, elle n'a pas de valeur` | fonction utilisée comme un nombre |
 | `'x' est déjà défini (ligne L)` | nom utilisé deux fois |
-| `'x' est un nom réservé` | nom interdit (`C`, `V`, `V8`, `V16`, `V32`, `P`, `F`, `si`, `sinon`, `tantque`, `fin`) |
+| `'x' est un nom réservé` | nom interdit (`C`, `V`, `V8`, `V16`, `V32`, `P`, `T`, `F`, `si`, `sinon`, `sinonsi`, `tantque`, `fin`, `pile`) |
 | `constante inconnue : 'x'` | nom utilisé sans avoir été défini |
 | `'x' est une variable : utilisez 'P -> x' pour vous placer dessus` | variable utilisée comme un nombre |
 | `'x' est une variable : écrivez '#x.' pour afficher sa valeur` | `#x` sans le point final |
@@ -1054,7 +1073,7 @@ bfc-rs/
 Les étapes du compilateur :
 
 1. **lex** : découpe le texte en jetons (nombres, noms, textes, instructions) avec leur numéro de ligne.
-2. **check_brackets** : vérifie les `[ ]`, les `si / sinon / fin`, les `tantque / fin` et les `F: / :F`.
+2. **check_brackets** : vérifie les `[ ]`, les `si / sinonsi / sinon / fin`, les `tantque / fin` et les `F: / :F`.
 3. **lower** : transforme les jetons en un texte interne simplifié.
 4. **compile_to_ir** : produit une liste d'opérations (l'IR) en fusionnant ce qui peut l'être.
 5. **optimize_loops** : remplace les boucles simples par des opérations directes.
