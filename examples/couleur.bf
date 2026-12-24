@@ -3,20 +3,16 @@
 // Couleur = fond * 16 + lettre. Exemple : 0x1E = fond bleu (1), lettres jaunes (E)
 C: ecran = 0xB8000
 C: titre = 0x1E
-C: normal = 0x2F
+C: normal = 0x1F
 C: alerte = 0x4F
 
-T40: texte = ""
-V: ligne = 0
-V: colonne = 0
-V: couleur = 0
 V: c = 0
 V16: a = 0
 V32: e = 0
 V16: n = 0
 
-// remplit tout l'écran avec la couleur choisie
-F: efface
+// remplit tout l'écran avec une couleur
+F: efface(couleur)
   ecran -> e
   0 -> n
   tantque n < 2000
@@ -28,8 +24,8 @@ F: efface
   fin
 :F
 
-// écrit texte à la ligne et à la colonne choisies
-F: ecrit
+// écrit un texte à une ligne et une colonne, dans une couleur
+F: ecrit(ligne, colonne, couleur, T60: texte)
   ligne * 160 -> e
   e + colonne -> e
   e + colonne -> e
@@ -46,10 +42,8 @@ F: ecrit
   fin
 :F
 
-normal -> couleur  efface
-titre -> couleur   5 -> ligne   25 -> colonne
-"*** BRAINFUCK 2.0 ***" -> texte  ecrit
-normal -> couleur  9 -> ligne   20 -> colonne
-"J'ecris moi-meme dans l'ecran !" -> texte  ecrit
-alerte -> couleur  13 -> ligne  30 -> colonne
-" Sans Linux " -> texte  ecrit
+efface(normal)
+ecrit(5, 25, titre, "*** BRAINFUCK 2.0 ***")
+ecrit(9, 20, normal, "Je peux interagir avec la VM")
+ecrit(13, 20, alerte, " Ce Langage fonctionne sans Linux !! ")
+ecrit(18, 35, 0x05, "David")

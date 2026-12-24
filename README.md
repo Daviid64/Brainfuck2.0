@@ -699,6 +699,8 @@ pile -> x   #x. "\n".    // 5
 
 ### Récursion
 
+Cette méthode sert pour les fonctions sans paramètres. Avec des [paramètres](#fonctions-avec-paramètres), la sauvegarde est automatique.
+
 Les variables sont partagées entre les fonctions. Pour qu'une fonction puisse s'appeler elle-même, elle **sauvegarde sur la pile** ce dont elle a besoin avant l'appel, et le reprend après.
 
 ```
@@ -770,7 +772,8 @@ F: affiche
 
 Règles :
 
-- **Pas de paramètres ni de valeur de retour** : une fonction lit et écrit les variables, qui sont partagées avec le reste du programme. Dans l'exemple, `a` est l'« entrée » et `r` la « sortie ».
+- **Une fonction voit toutes les variables déclarées avant elle** et peut les modifier. Dans l'exemple, `a` est l'« entrée » et `r` la « sortie ». On peut aussi lui donner des valeurs, avec des [paramètres](#fonctions-avec-paramètres).
+- **Il n'y a pas de valeur de retour** : la fonction range son résultat dans une variable.
 - **Une fonction doit être définie avant d'être appelée.** Une fonction peut en appeler une autre définie plus haut :
 
   ```
@@ -781,7 +784,7 @@ Règles :
   ```
 
 - **Les variables et constantes se déclarent avant la fonction**, jamais dedans (`V:` et `C:` y sont refusés).
-- **La récursion est possible** : une fonction peut s'appeler elle-même, à condition de sauvegarder ses variables sur la [pile](#la-pile) (les variables sont partagées). Il faut une condition d'arrêt, sinon le programme plante.
+- **La récursion est possible** : une fonction peut s'appeler elle-même. Le plus simple est d'utiliser des [paramètres](#fonctions-avec-paramètres). Sans eux, il faut sauvegarder ses variables sur la [pile](#la-pile). Il faut une condition d'arrêt, sinon le programme plante.
 - **On ne peut pas définir une fonction dans une autre fonction, ni à l'intérieur d'une boucle ou d'une condition.**
 - Le corps d'une fonction peut contenir tout le langage : calculs, `si`, `tantque`, `[ ]`, affichages, lecture au clavier (`,` et `@`).
 - **Le pointeur n'est pas protégé** : si une fonction déplace le pointeur, il reste déplacé après l'appel. À vous de le replacer avec `P -> nom` si besoin.
@@ -816,6 +819,53 @@ F: somme_jusqua_n
 :F
 somme_jusqua_n
 #s. "\n".                     // 15
+```
+
+### Fonctions avec paramètres
+
+Les paramètres se déclarent entre parenthèses, **collées au nom**. On appelle la fonction en donnant les valeurs dans le même ordre.
+
+```
+T20: nom = "David"
+F: salue(T20: qui, fois)
+  tantque fois > 0
+    "Salut ". $qui. " ! ".
+    fois - 1 -> fois
+  fin
+  "\n".
+:F
+
+salue("Bob", 2)                  // Salut Bob ! Salut Bob !
+salue(nom, 1)                    // Salut David !
+salue("M. " + nom, 1)            // Salut M. David !
+```
+
+| Déclaration | Le paramètre contient |
+|---|---|
+| `fois` ou `V: fois` | un nombre de 0 à 255 |
+| `V16: n` | un nombre de 0 à 65535 |
+| `V32: n` | un nombre de 0 à 4294967295 |
+| `T20: qui` | un texte de 20 caractères maximum |
+
+- **Valeurs acceptées** : un nombre, une constante, une variable, **un** calcul (`n - 1`, `a * b`), un texte ou des textes collés (`"M. " + nom`).
+- **Un paramètre n'existe que dans sa fonction.** Deux fonctions peuvent donc avoir un paramètre du même nom. S'il porte le nom d'une variable du programme, il la cache pendant la fonction, sans la modifier.
+- La fonction reçoit une **copie** : modifier `fois` ne change pas la variable donnée à l'appel.
+- Pour rendre un résultat, la fonction l'écrit dans une variable du programme.
+- `f()` et `f` sont équivalents pour une fonction sans paramètre.
+
+**Récursion.** Quand une fonction s'appelle elle-même, chaque appel a ses propres paramètres : la pile n'est pas nécessaire.
+
+```
+V32: r = 0
+F: fact(V32: n)
+  si n > 1
+    fact(n - 1)
+    r * n -> r                   // n a gardé sa valeur
+  sinon
+    1 -> r
+  fin
+:F
+fact(5) #r. "\n".                // 120
 ```
 
 ---
@@ -891,17 +941,13 @@ C: titre = 0x1E
 C: normal = 0x1F
 C: alerte = 0x4F
 
-T40: texte = ""
-V: ligne = 0
-V: colonne = 0
-V: couleur = 0
 V: c = 0
 V16: a = 0
 V32: e = 0
 V16: n = 0
 
-// remplit tout l'écran avec la couleur choisie
-F: efface
+// remplit tout l'écran avec une couleur
+F: efface(couleur)
   ecran -> e
   0 -> n
   tantque n < 2000
@@ -913,8 +959,8 @@ F: efface
   fin
 :F
 
-// écrit texte à la ligne et à la colonne choisies
-F: ecrit
+// écrit un texte à une ligne et une colonne, dans une couleur
+F: ecrit(ligne, colonne, couleur, T40: texte)
   ligne * 160 -> e
   e + colonne -> e
   e + colonne -> e
@@ -931,13 +977,10 @@ F: ecrit
   fin
 :F
 
-normal -> couleur  efface
-titre -> couleur   5 -> ligne   25 -> colonne
-"*** BRAINFUCK 2.0 ***" -> texte  ecrit
-normal -> couleur  9 -> ligne   20 -> colonne
-"J'ecris moi-meme dans l'ecran !" -> texte  ecrit
-alerte -> couleur  13 -> ligne  30 -> colonne
-" Sans Linux " -> texte  ecrit
+efface(normal)
+ecrit(5, 25, titre, "*** BRAINFUCK 2.0 ***")
+ecrit(9, 20, normal, "J'ecris moi-meme dans l'ecran !")
+ecrit(13, 30, alerte, " Sans Linux ")
 ```
 
 Les lettres accentuées ne fonctionnent pas avec cette méthode : l'écran utilise un autre code que vos textes. L'affichage ordinaire (`"é".`) fait la traduction, pas `M[adr]`.
@@ -1120,6 +1163,12 @@ Les erreurs indiquent la ligne du problème.
 | `le diviseur doit être compris entre 1 et 4294967295` | diviseur hors limites |
 | `la valeur comparée doit être comprise entre 0 et 4294967295` | nombre trop grand dans une condition |
 | `'V64:' n'existe pas : les largeurs possibles sont V8:, V16: et V32:` | largeur inconnue |
+| `la fonction 'f' attend des valeurs : f(n, s)` | `f` appelée sans parenthèses |
+| `il manque 1 valeur(s) à la fonction 'f'` / `trop de valeurs pour la fonction 'f'` | mauvais nombre de valeurs |
+| `le paramètre 'n' attend un nombre, pas un texte` / `attend un texte` | valeurs dans le mauvais ordre |
+| `300 est trop grand pour le paramètre 'n'` | déclarez le paramètre avec `V16:` ou `V32:` |
+| `fonction inconnue : 'f'` | faute de frappe, ou fonction définie après l'appel |
+| `variable inconnue : 'n' (un paramètre n'existe que dans sa fonction)` | paramètre utilisé en dehors de sa fonction |
 | `M[adresse] touche à la vraie mémoire de la machine : compilez avec --os` | `M[...]` sans l'option `--os` |
 | `adresse attendue : une variable, une constante ou un nombre...` | `M[]` ou `M[e + 1]` |
 | `300 ne tient pas dans une case (0 à 255)` | `300 -> M[adr]` |
@@ -1187,8 +1236,9 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte, démarrage, affichage et clavier AZERTY sans Linux (`--os`), accès aux vraies adresses de la machine (`M[adr]`).
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions avec paramètres, nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte, démarrage, affichage et clavier AZERTY sans Linux (`--os`), accès aux vraies adresses de la machine (`M[adr]`).
 
 À venir :
 
+- valeur de retour des fonctions
 - avec `--os` : ports du matériel (horloge, son) et interruptions

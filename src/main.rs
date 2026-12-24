@@ -133,6 +133,7 @@ enum Tok {
     While(VarRef, char, Rhs), // tantque a < b   (variable, comparaison, opérande)
     Text(TextOp),         // opération sur les textes
     Else,                 // sinon
+    CallSelf(usize, usize, usize, usize), // fact(n - 1) dans fact : (fonction, paramètres, nouvelles valeurs, taille)
     ElseIf,               // sinonsi (suivi de sa condition, un jeton If)
     End,                  // fin
     FnStart(usize),       // F: nom   (début de la définition de la fonction n°)
@@ -194,12 +195,13 @@ struct Program {
     conds: Vec<Cond>,
     mems: Vec<MemOp>,
     texts: Vec<TextOp>,
+    self_calls: Vec<(usize, usize, usize)>, // appels récursifs : (paramètres, nouvelles valeurs, taille)
     os: bool, // vrai avec --os : programme qui démarre sans système
 }
 
 impl Program {
     fn new() -> Self {
-        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new(), mems: Vec::new(), texts: Vec::new(), os: false }
+        Program { ops: Vec::new(), numbers: Vec::new(), calcs: Vec::new(), conds: Vec::new(), mems: Vec::new(), texts: Vec::new(), self_calls: Vec::new(), os: false }
     }
 
     fn emit(&mut self, kind: OpKind, arg: i32) {
@@ -228,6 +230,10 @@ fn parse_num(digits: &[char]) -> usize {
     }
     n
 }
+
+/// Les mots du langage, qui ne peuvent pas servir de noms
+const RESERVED: [&str; 14] =
+    ["C", "P", "V", "V8", "V16", "V32", "T", "F", "si", "sinon", "sinonsi", "tantque", "fin", "pile"];
 
 fn lex_error(line: usize, msg: &str) -> ! {
     eprintln!("Erreur ligne {} : {}", line, msg);
@@ -637,6 +643,198 @@ fn read_text_condition(chars: &[char], j: &mut usize, line: usize, consts: &Cons
     Some((src, cmp, rhs))
 }
 
+/// Un paramètre de fonction : son nom et la variable qui le contient
+#[derive(Clone, Debug)]
+struct Param {
+    name: String,
+    var: ParamVar,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ParamVar {
+    Num(VarRef),
+    Text(StrRef),
+}
+
+impl ParamVar {
+    /// La même variable, décalée de n cases
+    fn shift(self, n: usize) -> ParamVar {
+        match self {
+            ParamVar::Num(v) => ParamVar::Num(VarRef { addr: v.addr + n, w: v.w }),
+            ParamVar::Text(v) => ParamVar::Text(StrRef { addr: v.addr + n, cap: v.cap }),
+        }
+    }
+}
+
+/// Une fonction du langage : ses paramètres, rangés côte à côte à partir de la case start (len cases)
+struct FnInfo {
+    params: Vec<Param>,
+    start: usize,
+    len: usize,
+    // Quand la fonction s'appelle elle-même, les nouvelles valeurs sont d'abord calculées ici,
+    // car elles peuvent dépendre des anciennes : fact(n - 1)
+    tmp: Option<usize>,
+}
+
+/// Lit les paramètres d'une définition : (ligne, V16: total, T40: texte)     (i pointe sur la parenthèse)
+fn read_params(chars: &[char], i: &mut usize, line: usize, next_var: &mut usize) -> Vec<Param> {
+    let mut params: Vec<Param> = Vec::new();
+    *i += 1;
+    skip_spaces(chars, i);
+    if *i < chars.len() && chars[*i] == ')' {
+        *i += 1;
+        return params;
+    }
+    loop {
+        skip_spaces(chars, i);
+        let (mut name, mut end) = match peek_name(chars, *i) {
+            Some(x) => x,
+            None => lex_error(line, "nom de paramètre attendu, par exemple F: ecrit(ligne, colonne, T40: texte)"),
+        };
+        // largeur : V: V8: V16: V32: ou T40:   (sans rien : V:)
+        let mut kind = "V".to_string();
+        if end < chars.len() && chars[end] == ':' {
+            kind = name;
+            *i = end + 1;
+            skip_spaces(chars, i);
+            let next = match peek_name(chars, *i) {
+                Some(x) => x,
+                None => lex_error(line, &format!("nom de paramètre attendu après '{}:'", kind)),
+            };
+            name = next.0;
+            end = next.1;
+        }
+        if RESERVED.contains(&name.as_str()) {
+            lex_error(line, &format!("'{}' est un nom réservé", name));
+        }
+        if params.iter().any(|p| p.name == name) {
+            lex_error(line, &format!("deux paramètres portent le même nom : '{}'", name));
+        }
+        let addr = *next_var;
+        let var = match kind.as_str() {
+            "V" | "V8" => ParamVar::Num(VarRef { addr, w: 1 }),
+            "V16" => ParamVar::Num(VarRef { addr, w: 2 }),
+            "V32" => ParamVar::Num(VarRef { addr, w: 4 }),
+            "T" => lex_error(line, &format!("indiquez combien de caractères réserver, par exemple T20: {}", name)),
+            _ if kind.starts_with('T') && kind[1..].chars().all(|c| c.is_ascii_digit()) => {
+                let cap = kind[1..].parse::<usize>().unwrap_or(TAPE_SIZE).min(TAPE_SIZE);
+                if cap == 0 {
+                    lex_error(line, &format!("indiquez combien de caractères réserver, par exemple T20: {}", name));
+                }
+                ParamVar::Text(StrRef { addr, cap })
+            }
+            _ => lex_error(line, &format!("'{}:' : un paramètre se déclare avec V:, V16:, V32: ou T20:", kind)),
+        };
+        *next_var += match var {
+            ParamVar::Num(v) => v.w as usize,
+            ParamVar::Text(v) => v.cap + 1,
+        };
+        if *next_var > TAPE_SIZE {
+            lex_error(line, "plus assez de place en mémoire pour ces paramètres");
+        }
+        params.push(Param { name, var });
+        *i = end;
+        skip_spaces(chars, i);
+        match chars.get(*i) {
+            Some(',') => *i += 1,
+            Some(')') => {
+                *i += 1;
+                return params;
+            }
+            _ => lex_error(line, "',' ou ')' attendu dans la liste des paramètres"),
+        }
+    }
+}
+
+/// Lit une valeur donnée à une fonction et la range dans dst :
+/// un nombre, une variable, un calcul (n - 1), ou un texte ("Bonjour " + nom)
+fn read_arg(tokens: &mut Vec<Token>, chars: &[char], j: &mut usize, line: usize, consts: &Consts, param: &Param, dst: ParamVar) {
+    let text = read_text_part(chars, j, line, consts);
+    let dst = match (dst, text) {
+        (ParamVar::Text(dst), Some(first)) => {
+            let mut parts = vec![first];
+            loop {
+                skip_spaces(chars, j);
+                if *j >= chars.len() || chars[*j] != '+' {
+                    break;
+                }
+                *j += 1;
+                skip_spaces(chars, j);
+                match read_text_part(chars, j, line, consts) {
+                    Some(part) => parts.push(part),
+                    None => lex_error(line, "on ne peut coller ensemble que des textes"),
+                }
+            }
+            check_text_fits(&parts, dst, &param.name, line);
+            tokens.push(Token { tok: Tok::Text(TextOp::Set(parts, dst)), line });
+            return;
+        }
+        (ParamVar::Text(_), None) => lex_error(line, &format!("le paramètre '{}' attend un texte", param.name)),
+        (ParamVar::Num(_), Some(_)) => lex_error(line, &format!("le paramètre '{}' attend un nombre, pas un texte", param.name)),
+        (ParamVar::Num(dst), None) => dst,
+    };
+    if *j < chars.len() && (chars[*j] == '[' || at_machine(chars, *j)) {
+        lex_error(line, "une lecture en mémoire se fait avant l'appel : [adr] -> x, puis donnez x à la fonction");
+    }
+    // une variable, seule ou au début d'un calcul
+    if let Some((name, end)) = peek_name(chars, *j) {
+        if let Some((Name::Var(src), _)) = consts.get(&name) {
+            *j = end;
+            skip_spaces(chars, j);
+            let shift = *j + 1 < chars.len() && (chars[*j] == '<' || chars[*j] == '>') && chars[*j + 1] == chars[*j];
+            if *j < chars.len() && ("+-*/%&|^".contains(chars[*j]) || shift) {
+                let op = chars[*j];
+                *j += if shift { 2 } else { 1 };
+                skip_spaces(chars, j);
+                let rhs = read_rhs(chars, j, line, consts, op);
+                tokens.push(Token { tok: Tok::Calc(*src, op, rhs, dst), line });
+            } else {
+                tokens.push(Token { tok: Tok::Copy(*src, dst), line });
+            }
+            return;
+        }
+        if !consts.contains_key(&name) {
+            lex_error(line, &format!("nom inconnu : '{}'", name));
+        }
+    }
+    // 5 - a : un calcul commence toujours par une variable
+    if chars.get(*j).map_or(false, |c| c.is_ascii_digit()) {
+        let mut k = *j;
+        read_number(chars, &mut k, line);
+        skip_spaces(chars, &mut k);
+        if k < chars.len() && "+-*/%&|^".contains(chars[k]) {
+            k += 1;
+            skip_spaces(chars, &mut k);
+            if let Some((name, _)) = peek_name(chars, k) {
+                if matches!(consts.get(&name), Some((Name::Var(_), _))) {
+                    lex_error(line, "un calcul commence par une variable : faites-le avant l'appel (5 -> t, puis t - a -> t)");
+                }
+            }
+        }
+    }
+    let n = parse_sum(chars, j, line, consts);
+    let max = (1i64 << (8 * dst.w as u32)) - 1;
+    if n > max {
+        let conseil = if dst.w == 1 { "V16: ou V32:" } else { "V32:" };
+        let conseil = if dst.w == 4 { String::new() } else { format!(" (déclarez-le avec {})", conseil) };
+        lex_error(line, &format!("{} est trop grand pour le paramètre '{}', qui va de 0 à {}{}", n, param.name, max, conseil));
+    }
+    tokens.push(Token { tok: Tok::Assign(n.rem_euclid(1i64 << 32) as u32, dst), line });
+}
+
+/// Deuxième opérande d'un calcul : une variable, ou un nombre / une constante / un calcul entre parenthèses
+fn read_rhs(chars: &[char], j: &mut usize, line: usize, consts: &Consts, op: char) -> Rhs {
+    match read_operand(chars, j, line, consts) {
+        Operand::Cell(a) => Rhs::Cell(a),
+        Operand::Value(v) => {
+            if (op == '/' || op == '%') && !(1..=u32::MAX as i64).contains(&v) {
+                lex_error(line, "le diviseur doit être compris entre 1 et 4294967295");
+            }
+            Rhs::Num(v.rem_euclid(1i64 << 32) as u32)
+        }
+    }
+}
+
 /// Lit une comparaison : == != <= >= < >   et renvoie son code
 fn read_comparison(chars: &[char], j: &mut usize, line: usize) -> char {
     skip_spaces(chars, j);
@@ -958,7 +1156,8 @@ fn lex(src: &str) -> Vec<Token> {
     let mut consts: Consts = HashMap::new();
     let mut next_var: usize = 0; // prochaine case libre pour une variable
     let mut current_fn: Option<(String, usize, usize)> = None; // fonction en cours : (nom, ligne, numéro)
-    let mut fn_count: usize = 0; // nombre de fonctions définies
+    let mut fns: Vec<FnInfo> = Vec::new(); // les fonctions définies, dans l'ordre
+    let mut hidden: Vec<(String, Option<(Name, usize)>)> = Vec::new(); // noms cachés par les paramètres de la fonction en cours
     let mut i = 0;
     let mut line = 1;
 
@@ -1106,6 +1305,13 @@ fn lex(src: &str) -> Vec<Token> {
             match current_fn.take() {
                 None => lex_error(line, "':F' sans 'F:' (aucune fonction n'est ouverte)"),
                 Some((name, _, idx)) => {
+                    // les paramètres disparaissent, et les noms qu'ils cachaient reviennent
+                    for (param, old) in hidden.drain(..) {
+                        match old {
+                            Some(value) => consts.insert(param, value),
+                            None => consts.remove(&param),
+                        };
+                    }
                     consts.insert(name, (Name::Func(idx), line));
                     tokens.push(Token { tok: Tok::FnEnd, line });
                 }
@@ -1218,7 +1424,7 @@ fn lex(src: &str) -> Vec<Token> {
                     i += 1;
                 }
                 let name: String = chars[name_start..i].iter().collect();
-                if ["C", "P", "V", "V8", "V16", "V32", "T", "F", "si", "sinon", "sinonsi", "tantque", "fin", "pile"].contains(&name.as_str()) {
+                if RESERVED.contains(&name.as_str()) {
                     lex_error(line, &format!("'{}' est un nom réservé", name));
                 }
                 if let Some(&(_, prev)) = consts.get(&name) {
@@ -1233,9 +1439,25 @@ fn lex(src: &str) -> Vec<Token> {
                             &format!("une fonction ne peut pas en contenir une autre ('{}' est ouverte depuis la ligne {})", fname, fline),
                         );
                     }
-                    let idx = fn_count;
-                    fn_count += 1;
+                    let idx = fns.len();
                     consts.insert(name.clone(), (Name::Func(idx), line));
+                    // F: ecrit(ligne, T40: texte)  : les paramètres n'existent que dans la fonction
+                    let start = next_var;
+                    let mut params = Vec::new();
+                    if i < chars.len() && chars[i] == '(' {
+                        params = read_params(&chars, &mut i, line, &mut next_var);
+                    }
+                    for p in &params {
+                        if p.name == name {
+                            lex_error(line, &format!("un paramètre ne peut pas porter le nom de sa fonction : '{}'", name));
+                        }
+                        let value = match p.var {
+                            ParamVar::Num(v) => Name::Var(v),
+                            ParamVar::Text(v) => Name::Str(v),
+                        };
+                        hidden.push((p.name.clone(), consts.insert(p.name.clone(), (value, line))));
+                    }
+                    fns.push(FnInfo { params, start, len: next_var - start, tmp: None });
                     current_fn = Some((name, line, idx));
                     tokens.push(Token { tok: Tok::FnStart(idx), line });
                     continue;
@@ -1412,8 +1634,69 @@ fn lex(src: &str) -> Vec<Token> {
 
             // Appel d'une fonction : son nom suffit (une fonction peut s'appeler elle-même)
             if let Some((Name::Func(f), _)) = consts.get(&word) {
-                tokens.push(Token { tok: Tok::Call(*f), line });
+                let f = *f;
+                let expected = fns[f].params.len();
+                let names: Vec<&str> = fns[f].params.iter().map(|p| p.name.as_str()).collect();
+                let model = if expected == 0 { word.clone() } else { format!("{}({})", word, names.join(", ")) };
+                if i >= chars.len() || chars[i] != '(' {
+                    if expected > 0 {
+                        lex_error(line, &format!("la fonction '{}' attend des valeurs : {}", word, model));
+                    }
+                    tokens.push(Token { tok: Tok::Call(f), line });
+                    continue;
+                }
+
+                // ecrit(5, 25, "Bonjour") : on range chaque valeur dans son paramètre, puis on appelle
+                let start = fns[f].start;
+                let len = fns[f].len;
+                let recursive = expected > 0 && matches!(&current_fn, Some((_, _, idx)) if *idx == f);
+                if recursive && fns[f].tmp.is_none() {
+                    fns[f].tmp = Some(next_var);
+                    next_var += len;
+                    if next_var > TAPE_SIZE {
+                        lex_error(line, "plus assez de place en mémoire pour ces paramètres");
+                    }
+                }
+                let offset = if recursive { fns[f].tmp.unwrap() - start } else { 0 };
+                let mut j = i + 1;
+                skip_spaces(&chars, &mut j);
+                let mut count = 0;
+                if j < chars.len() && chars[j] == ')' {
+                    j += 1;
+                } else {
+                    loop {
+                        if count >= expected {
+                            lex_error(line, &format!("trop de valeurs pour la fonction '{}' : elle s'appelle avec {}", word, model));
+                        }
+                        skip_spaces(&chars, &mut j);
+                        let param = fns[f].params[count].clone();
+                        read_arg(&mut tokens, &chars, &mut j, line, &consts, &param, param.var.shift(offset));
+                        count += 1;
+                        skip_spaces(&chars, &mut j);
+                        match chars.get(j) {
+                            Some(',') => j += 1,
+                            Some(')') => {
+                                j += 1;
+                                break;
+                            }
+                            _ => lex_error(line, &format!("',' ou ')' attendu après la valeur de '{}' (un seul calcul par valeur, comme n - 1)", param.name)),
+                        }
+                    }
+                }
+                if count < expected {
+                    lex_error(line, &format!("il manque {} valeur(s) à la fonction '{}' : {}", expected - count, word, model));
+                }
+                i = j;
+                if recursive {
+                    tokens.push(Token { tok: Tok::CallSelf(f, start, start + offset, len), line });
+                } else {
+                    tokens.push(Token { tok: Tok::Call(f), line });
+                }
                 continue;
+            }
+            // ecrti(5) : fonction inconnue
+            if i < chars.len() && chars[i] == '(' && !consts.contains_key(&word) {
+                lex_error(line, &format!("fonction inconnue : '{}' (une fonction se définit avant d'être appelée)", word));
             }
 
             // Texte : nom -> copie    prenom + nom -> phrase
@@ -1424,6 +1707,32 @@ fn lex(src: &str) -> Vec<Token> {
                 }
                 i = j;
                 continue;
+            }
+
+            // zz + 1 -> a  avec zz inconnu : même chose
+            if !consts.contains_key(&word) {
+                let mut k = i;
+                skip_spaces(&chars, &mut k);
+                let double = k + 1 < chars.len() && (chars[k] == '<' || chars[k] == '>') && chars[k + 1] == chars[k];
+                if k < chars.len() && ("+-*/%&|^".contains(chars[k]) || double) {
+                    k += if double { 2 } else { 1 };
+                    skip_spaces(&chars, &mut k);
+                    let from = k;
+                    while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+                        k += 1;
+                    }
+                    if k > from {
+                        if let Some(a) = arrow_ahead(&chars, k) {
+                            let mut m = a + 2;
+                            skip_spaces(&chars, &mut m);
+                            if let Some((dst, _)) = peek_name(&chars, m) {
+                                if matches!(consts.get(&dst), Some((Name::Var(_), _))) {
+                                    lex_error(line, &format!("variable inconnue : '{}' (un paramètre n'existe que dans sa fonction)", word));
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Nom inconnu devant une flèche vers une variable : c'est une faute de frappe, pas un commentaire
@@ -1479,15 +1788,7 @@ fn lex(src: &str) -> Vec<Token> {
                         skip_spaces(&chars, &mut j);
 
                         // deuxième opérande : une variable, ou un nombre / une constante / un calcul
-                        let rhs = match read_operand(&chars, &mut j, line, &consts) {
-                            Operand::Cell(a) => Rhs::Cell(a),
-                            Operand::Value(v) => {
-                                if (op == '/' || op == '%') && !(1..=u32::MAX as i64).contains(&v) {
-                                    lex_error(line, "le diviseur doit être compris entre 1 et 4294967295");
-                                }
-                                Rhs::Num(v.rem_euclid(1i64 << 32) as u32)
-                            }
-                        };
+                        let rhs = read_rhs(&chars, &mut j, line, &consts, op);
 
                         skip_spaces(&chars, &mut j);
                         if !(j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] == '>') {
@@ -1794,6 +2095,9 @@ fn lower(tokens: &[Token]) -> (String, Vec<String>, Vec<TextOp>) {
                 out.push(' ');
             }
             Tok::FnEnd => out.push_str(") "),
+            Tok::CallSelf(f, start, tmp, len) => {
+                out.push_str(&format!("S{}:{}:{}:{} ", f, start, tmp, len));
+            }
             Tok::Call(idx) => {
                 out.push('*');
                 out.push_str(&idx.to_string());
@@ -2018,6 +2322,19 @@ fn compile_to_ir(src: &str, texts: Vec<String>, text_ops: Vec<TextOp>) -> Progra
                 continue;
             }
             ')' => p.emit(OpKind::FnEnd, 0),
+
+            'S' => {
+                // Sf:start:tmp:len   la fonction f s'appelle elle-même avec de nouveaux paramètres
+                let end = bytes[i..].iter().position(|&b| b == b' ').map(|k| i + k).unwrap_or(bytes.len());
+                let body = std::str::from_utf8(&bytes[i + 1..end]).unwrap();
+                let f: Vec<usize> = body.split(':').map(|x| x.parse().unwrap()).collect();
+                p.self_calls.push((f[1], f[2], f[3]));
+                let index = p.self_calls.len() as i32;
+                p.emit(OpKind::Call, f[0] as i32);
+                p.ops.last_mut().unwrap().arg2 = index; // 0 : appel ordinaire
+                i = end;
+                continue;
+            }
 
             '|' => p.emit(OpKind::Else, 0),
             ';' => p.emit(OpKind::EndIf, 0),
@@ -2573,6 +2890,15 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
                     let v = VarRef { addr: op.arg as usize, w: op.arg2 as u8 };
                     writeln!(out, "    write!(out, \"{{}}\", {}).unwrap();", rd(v))?;
                 }
+            }
+
+            OpKind::Call if op.arg2 > 0 => {
+                // on garde nos paramètres de côté, on met les nouveaux, on appelle, puis on reprend les nôtres
+                let (start, tmp, len) = p.self_calls[op.arg2 as usize - 1];
+                writeln!(out, "    {{ let mut keep = [0u8; {}]; keep.copy_from_slice(&tape[{}..{}]);", len, start, start + len)?;
+                writeln!(out, "      tape.copy_within({}..{}, {});", tmp, tmp + len, start)?;
+                writeln!(out, "      f{}(tape, &mut ptr, out{});", op.arg, if uses_input { ", stdin_lock" } else { "" })?;
+                writeln!(out, "      tape[{}..{}].copy_from_slice(&keep); }}", start, start + len)?;
             }
 
             OpKind::Call => {
