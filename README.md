@@ -130,6 +130,8 @@ Un nombre suivi de `=` **met la case courante à cette valeur** :
 | `=` | la case courante vaut 0 |
 | `(0-1)=` | la case courante vaut 255 (le résultat est pris modulo 256) |
 
+Un nombre peut s'écrire en **hexadécimal** avec `0x` : `0xFF` vaut 255 et `0xB8000` vaut 753664. C'est l'écriture habituelle des adresses et des couleurs.
+
 Un **caractère** entre apostrophes vaut son code ASCII : `'A'` vaut 65. Les échappements `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''` et `'\"'` sont acceptés.
 
 ```
@@ -845,6 +847,101 @@ Pour voir l'affichage dans le terminal au lieu d'une fenêtre, ajoutez `-nograph
 - Avec `-nographic`, on tape directement dans le terminal.
 - Pendant l'attente d'une touche, le programme interroge le clavier sans arrêt : QEMU utilise alors un cœur du processeur à 100 %.
 
+### Les vraies adresses de la machine : M[adr]
+
+`[adr]` désigne une case de la **bande** de votre programme. `M[adr]` désigne une **vraie adresse** de la machine : la mémoire de l'écran, ou celle de certains matériels.
+
+| Écriture | Effet |
+|---|---|
+| `M[adr] -> x` | lit la mémoire de la machine à l'adresse contenue dans `adr` |
+| `x -> M[adr]` | écrit `x` à cette adresse |
+| `65 -> M[adr]` | écrit un nombre de 0 à 255 (un octet) |
+| `M[0xB8000] -> x`, `x -> M[ecran]` | adresse fixe : un nombre ou une constante |
+
+- **Seulement avec `--os`** : sous Linux, un programme n'a pas le droit de toucher à ces adresses. Sans `--os`, c'est une erreur de compilation.
+- La largeur de la variable donne le nombre d'octets : 1 pour `V:`, 2 pour `V16:`, 4 pour `V32:`.
+- Utilisez une `V32:` pour contenir une adresse : `0xB8000` ne tient pas dans une `V16:`.
+- Pour une adresse calculée, faites d'abord le calcul dans une variable : `e + 1 -> e`, puis `M[e]`.
+- Les adresses vont jusqu'à 4 Go (`0xFFFFFFFF`).
+- **Aucune protection** : le programme lui-même est rangé à partir de `0x100000` (1 Mo). Écrire au mauvais endroit peut l'abîmer et planter la machine virtuelle. Votre PC, lui, ne risque rien.
+
+**L'écran** commence à `0xB8000`. Il fait 25 lignes de 80 caractères, et chaque caractère occupe **2 octets** : la lettre, puis sa couleur. Le caractère de la ligne `l` et de la colonne `c` (comptées à partir de 0) est donc à l'adresse `0xB8000 + l * 160 + c * 2`.
+
+**La couleur** s'écrit bien en hexadécimal : premier chiffre pour le fond (0 à 7), deuxième pour la lettre (0 à F).
+
+| Chiffre | Couleur | Chiffre | Couleur |
+|---|---|---|---|
+| 0 | noir | 8 | gris foncé |
+| 1 | bleu | 9 | bleu clair |
+| 2 | vert | A | vert clair |
+| 3 | cyan | B | cyan clair |
+| 4 | rouge | C | rouge clair |
+| 5 | magenta | D | magenta clair |
+| 6 | marron | E | jaune |
+| 7 | gris clair | F | blanc |
+
+`0x1E` donne donc une lettre jaune sur fond bleu. Exemple complet, avec une fonction qui remplit l'écran et une autre qui écrit un texte où l'on veut :
+
+```
+// Ecrire en couleur, directement dans la mémoire de l'écran (à compiler avec --os)
+// Chaque caractère de l'écran occupe 2 octets : la lettre, puis sa couleur.
+// Couleur = fond * 16 + lettre. Exemple : 0x1E = fond bleu (1), lettres jaunes (E)
+C: ecran = 0xB8000
+C: titre = 0x1E
+C: normal = 0x1F
+C: alerte = 0x4F
+
+T40: texte = ""
+V: ligne = 0
+V: colonne = 0
+V: couleur = 0
+V: c = 0
+V16: a = 0
+V32: e = 0
+V16: n = 0
+
+// remplit tout l'écran avec la couleur choisie
+F: efface
+  ecran -> e
+  0 -> n
+  tantque n < 2000
+    ' ' -> M[e]
+    e + 1 -> e
+    couleur -> M[e]
+    e + 1 -> e
+    n + 1 -> n
+  fin
+:F
+
+// écrit texte à la ligne et à la colonne choisies
+F: ecrit
+  ligne * 160 -> e
+  e + colonne -> e
+  e + colonne -> e
+  e + ecran -> e
+  &texte -> a
+  [a] -> c
+  tantque c != 0
+    c -> M[e]
+    e + 1 -> e
+    couleur -> M[e]
+    e + 1 -> e
+    a + 1 -> a
+    [a] -> c
+  fin
+:F
+
+normal -> couleur  efface
+titre -> couleur   5 -> ligne   25 -> colonne
+"*** BRAINFUCK 2.0 ***" -> texte  ecrit
+normal -> couleur  9 -> ligne   20 -> colonne
+"J'ecris moi-meme dans l'ecran !" -> texte  ecrit
+alerte -> couleur  13 -> ligne  30 -> colonne
+" Sans Linux " -> texte  ecrit
+```
+
+Les lettres accentuées ne fonctionnent pas avec cette méthode : l'écran utilise un autre code que vos textes. L'affichage ordinaire (`"é".`) fait la traduction, pas `M[adr]`.
+
 ### Un mini-système
 
 ```
@@ -894,6 +991,8 @@ Ce qui se passe au démarrage : QEMU place le programme en mémoire à l'adresse
 | `F` | définir une fonction (`F: nom ... :F`) |
 | `si`, `sinonsi`, `sinon`, `tantque`, `fin` | conditions et boucles |
 | `pile` | la pile (`x -> pile`, `pile -> x`) |
+
+`M` n'est pas réservé, mais `M[` désigne toujours la mémoire de la machine.
 
 Ils ne peuvent pas servir de noms de constantes ou de variables.
 
@@ -1021,6 +1120,9 @@ Les erreurs indiquent la ligne du problème.
 | `le diviseur doit être compris entre 1 et 4294967295` | diviseur hors limites |
 | `la valeur comparée doit être comprise entre 0 et 4294967295` | nombre trop grand dans une condition |
 | `'V64:' n'existe pas : les largeurs possibles sont V8:, V16: et V32:` | largeur inconnue |
+| `M[adresse] touche à la vraie mémoire de la machine : compilez avec --os` | `M[...]` sans l'option `--os` |
+| `adresse attendue : une variable, une constante ou un nombre...` | `M[]` ou `M[e + 1]` |
+| `300 ne tient pas dans une case (0 à 255)` | `300 -> M[adr]` |
 | `adresse attendue entre crochets, par exemple [adr]` | `x -> [` incomplet ou `x -> [zz + 1]` |
 | `copier de mémoire à mémoire n'est pas possible directement` | `[a] -> [b]` : passez par une variable |
 | `une écriture en mémoire termine la chaîne de flèches` | une flèche après `x -> [adr]` |
@@ -1085,8 +1187,8 @@ Les étapes du compilateur :
 
 ## Feuille de route
 
-Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte, démarrage, affichage et clavier AZERTY sans Linux (`--os`).
+Fait : instructions classiques, répétitions, affectation, texte, nombres, calculs à la compilation, constantes, variables, copie, calculs à l'exécution, conditions, boucle `tantque`, fonctions (sans paramètres), nombres de 8, 16 et 32 bits, accès mémoire par adresse (tableaux), pile et récursion, opérations sur les bits, constantes et variables de texte, démarrage, affichage et clavier AZERTY sans Linux (`--os`), accès aux vraies adresses de la machine (`M[adr]`).
 
 À venir :
 
-- avec `--os` : accès aux vraies adresses de la machine (écran, matériel)
+- avec `--os` : ports du matériel (horloge, son) et interruptions

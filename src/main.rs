@@ -32,6 +32,14 @@ impl VarRef {
 enum Addr {
     Var(VarRef),
     Const(u32),
+    MachineVar(VarRef), // M[adr] : une vraie adresse de la machine (avec --os), et non une case de la bande
+    MachineConst(u32),
+}
+
+impl Addr {
+    fn is_machine(&self) -> bool {
+        matches!(self, Addr::MachineVar(_) | Addr::MachineConst(_))
+    }
 }
 
 /// Un accès à la mémoire par adresse
@@ -239,8 +247,20 @@ fn escape_value(c: char, line: usize) -> u32 {
     }
 }
 
-/// Lit un nombre à la position i : des chiffres (72) ou un caractère ('A').
+/// Lit un nombre à la position i : des chiffres (72), de l'hexadécimal (0xB8000) ou un caractère ('A').
 fn read_number(chars: &[char], i: &mut usize, line: usize) -> usize {
+    if chars[*i] == '0' && *i + 2 < chars.len() && (chars[*i + 1] == 'x' || chars[*i + 1] == 'X') && chars[*i + 2].is_ascii_hexdigit() {
+        let mut n: usize = 0;
+        *i += 2;
+        while *i < chars.len() && chars[*i].is_ascii_hexdigit() {
+            n = n.saturating_mul(16).saturating_add(chars[*i].to_digit(16).unwrap() as usize);
+            *i += 1;
+        }
+        if *i < chars.len() && (chars[*i].is_alphanumeric() || chars[*i] == '_') {
+            lex_error(line, &format!("'{}' n'est pas un chiffre hexadécimal (0 à 9 et A à F)", chars[*i]));
+        }
+        return n;
+    }
     if chars[*i].is_ascii_digit() {
         let start = *i;
         while *i < chars.len() && chars[*i].is_ascii_digit() {
@@ -767,6 +787,50 @@ fn read_bracket_addr(chars: &[char], j: &mut usize, line: usize, consts: &Consts
     }
 }
 
+/// Vrai si M[ se trouve à la position j
+fn at_machine(chars: &[char], j: usize) -> bool {
+    j + 1 < chars.len() && chars[j] == 'M' && chars[j + 1] == '['
+}
+
+/// Lit M[adr] (j pointe sur le M) : une vraie adresse de la machine
+fn read_machine_addr(chars: &[char], j: &mut usize, line: usize, consts: &Consts) -> Addr {
+    let bad = || -> ! {
+        lex_error(line, "adresse attendue : une variable, une constante ou un nombre, par exemple M[adr] ou M[0xB8000] (pour une adresse calculée, faites d'abord le calcul dans une variable)")
+    };
+    let mut k = *j + 2;
+    skip_spaces(chars, &mut k);
+    let mut addr = None;
+    if let Some((name, end)) = peek_name(chars, k) {
+        match consts.get(&name) {
+            Some((Name::Var(v), _)) => {
+                addr = Some(Addr::MachineVar(*v));
+                k = end;
+            }
+            None => lex_error(line, &format!("variable inconnue : '{}'", name)),
+            _ => {}
+        }
+    }
+    let addr = match addr {
+        Some(a) => a,
+        None => {
+            if k >= chars.len() || chars[k] == ']' {
+                bad();
+            }
+            let v = parse_term(chars, &mut k, line, false, consts);
+            if v < 0 || v > u32::MAX as i64 {
+                lex_error(line, "adresse trop grande : elle doit tenir sur 32 bits (0 à 0xFFFFFFFF)");
+            }
+            Addr::MachineConst(v as u32)
+        }
+    };
+    skip_spaces(chars, &mut k);
+    if k >= chars.len() || chars[k] != ']' {
+        bad();
+    }
+    *j = k + 1;
+    addr
+}
+
 /// Destination d'une flèche : une variable, ou la mémoire à une adresse [adr]
 enum Dest {
     Stack,
@@ -782,6 +846,9 @@ fn read_dest_or_mem(chars: &[char], j: &mut usize, line: usize, consts: &Consts)
     {
         *j += 4;
         return Dest::Stack;
+    }
+    if at_machine(chars, *j) {
+        return Dest::Mem(read_machine_addr(chars, j, line, consts));
     }
     if *j < chars.len() && chars[*j] == '[' {
         match read_bracket_addr(chars, j, line, consts) {
@@ -804,7 +871,12 @@ fn assign_value(tokens: &mut Vec<Token>, chars: &[char], k: usize, line: usize, 
                 read_arrows(tokens, chars, &mut j, line, consts, dst);
             }
         }
-        Dest::Mem(addr) => tokens.push(Token { tok: Tok::StoreNum(value, addr), line }),
+        Dest::Mem(addr) => {
+            if addr.is_machine() && value > 255 {
+                lex_error(line, &format!("{} ne tient pas dans une case (0 à 255) : passez par une variable V16: ou V32:", value));
+            }
+            tokens.push(Token { tok: Tok::StoreNum(value, addr), line });
+        }
         Dest::Stack => {
             tokens.push(Token { tok: Tok::PushNum(value), line });
             if arrow_ahead(chars, j).is_some() {
@@ -904,6 +976,29 @@ fn lex(src: &str) -> Vec<Token> {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
+            continue;
+        }
+
+        // M[adr] -> x : lit une vraie adresse de la machine
+        if at_machine(&chars, i) {
+            let mut j = i;
+            let addr = read_machine_addr(&chars, &mut j, line, &consts);
+            let k = match arrow_ahead(&chars, j) {
+                Some(k) => k,
+                None => lex_error(line, "'->' attendu : écrivez par exemple 'M[adr] -> x' pour lire ou 'x -> M[adr]' pour écrire"),
+            };
+            j = k + 2;
+            skip_spaces(&chars, &mut j);
+            if at_machine(&chars, j) || (j < chars.len() && chars[j] == '[') {
+                lex_error(line, "copier de mémoire à mémoire n'est pas possible directement : passez par une variable (M[a] -> x -> M[b])");
+            }
+            let dst = read_dest(&chars, &mut j, line, &consts);
+            tokens.push(Token { tok: Tok::Load(addr, dst), line });
+            if let Some(k2) = arrow_ahead(&chars, j) {
+                j = k2;
+                read_arrows(&mut tokens, &chars, &mut j, line, &consts, dst);
+            }
+            i = j;
             continue;
         }
 
@@ -1423,7 +1518,7 @@ fn lex(src: &str) -> Vec<Token> {
                 if let Some(k) = arrow_ahead(&chars, j) {
                     let mut j2 = k + 2;
                     skip_spaces(&chars, &mut j2);
-                    if j2 < chars.len() && chars[j2] == '[' {
+                    if at_machine(&chars, j2) || (j2 < chars.len() && chars[j2] == '[') {
                         lex_error(line, "copier de mémoire à mémoire n'est pas possible directement : passez par une variable ([a] -> x -> [b])");
                     }
                     let dst = read_dest(&chars, &mut j2, line, &consts);
@@ -1607,12 +1702,18 @@ fn enc_addr(a: &Addr) -> String {
     match a {
         Addr::Var(v) => format!("v{}", v.enc()),
         Addr::Const(c) => format!("k{}", c),
+        Addr::MachineVar(v) => format!("V{}", v.enc()),
+        Addr::MachineConst(c) => format!("K{}", c),
     }
 }
 
 fn dec_addr(s: &str) -> Addr {
     if let Some(rest) = s.strip_prefix('v') {
         Addr::Var(VarRef::dec(rest))
+    } else if let Some(rest) = s.strip_prefix('V') {
+        Addr::MachineVar(VarRef::dec(rest))
+    } else if let Some(rest) = s.strip_prefix('K') {
+        Addr::MachineConst(rest.parse().unwrap())
     } else {
         Addr::Const(s[1..].parse().unwrap())
     }
@@ -2375,10 +2476,23 @@ fn gen_ops(p: &Program, ops: &[Op], out: &mut impl Write, uses_input: bool, in_f
                     }
                     continue;
                 }
+                if m.addr.is_machine() {
+                    let a = match m.addr {
+                        Addr::MachineVar(v) | Addr::Var(v) => rd(v),
+                        Addr::MachineConst(c) | Addr::Const(c) => format!("{}u32", c),
+                    };
+                    match m.kind {
+                        'L' => writeln!(out, "    {{ let v = m_read({}, {}); {} }}", a, m.var.w, wr(m.var, "v"))?,
+                        'S' => writeln!(out, "    m_write({}, {}, {});", a, m.var.w, rd(m.var))?,
+                        _ => writeln!(out, "    m_write({}, 1, {}u32);", a, m.value)?,
+                    }
+                    continue;
+                }
                 // l'adresse : le contenu d'une variable (ramené dans la bande) ou un nombre fixe
                 let addr = match m.addr {
                     Addr::Var(v) => format!("({} as usize) % {}", rd(v), TAPE_SIZE),
                     Addr::Const(c) => format!("{}usize", c),
+                    _ => unreachable!(),
                 };
                 // la case n° k après l'adresse a (la bande est circulaire)
                 let cell = |k: u8| -> String {
@@ -2627,6 +2741,31 @@ unsafe fn inb(port: u16) -> u8 {
     let v: u8;
     asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags));
     v
+}
+
+// M[adr] : lit ou écrit à une vraie adresse de la machine, sur 1, 2 ou 4 octets.
+// En assembleur, pour que Rust ne supprime ni ne regroupe jamais ces accès : le matériel les voit tous.
+fn m_read(a: u32, w: u8) -> u32 {
+    let a = a as usize;
+    let v: u32;
+    unsafe {
+        match w {
+            1 => asm!("movzx {0:e}, byte ptr [{1}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+            2 => asm!("movzx {0:e}, word ptr [{1}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+            _ => asm!("mov {0:e}, dword ptr [{1}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)),
+        }
+    }
+    v
+}
+fn m_write(a: u32, w: u8, v: u32) {
+    let a = a as usize;
+    unsafe {
+        match w {
+            1 => asm!("mov byte ptr [{0}], {1}", in(reg) a, in(reg_byte) v as u8, options(nostack, preserves_flags)),
+            2 => asm!("mov word ptr [{0}], {1:x}", in(reg) a, in(reg) v, options(nostack, preserves_flags)),
+            _ => asm!("mov dword ptr [{0}], {1:e}", in(reg) a, in(reg) v, options(nostack, preserves_flags)),
+        }
+    }
 }
 
 /// Fin du programme : le processeur se met en sommeil
@@ -3301,6 +3440,16 @@ fn main() {
     let tokens = lex(&read_file(&src_path));
     check_brackets(&tokens);
     let tokens = expand_elseif(tokens);
+    if !os {
+        // Linux interdit à un programme de toucher aux vraies adresses : il serait arrêté aussitôt
+        let machine = |t: &&Token| match &t.tok {
+            Tok::Load(a, _) | Tok::Store(_, a) | Tok::StoreNum(_, a) => a.is_machine(),
+            _ => false,
+        };
+        if let Some(t) = tokens.iter().find(machine) {
+            lex_error(t.line, "M[adresse] touche à la vraie mémoire de la machine : compilez avec --os");
+        }
+    }
     let (src, texts, text_ops) = lower(&tokens);
 
     let mut prog = compile_to_ir(&src, texts, text_ops);
